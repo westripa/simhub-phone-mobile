@@ -70,7 +70,7 @@ class PhoneCoreBridge(
                     if (stored.any { it.enabled }) {
                         PhoneCallService.startCore(ctx)
                     }
-                    result.success(null)
+                    result.success(core.accountsPayload())
                 }
                 "updateAccountMeta" -> {
                     val ctx = requireContext()
@@ -169,6 +169,13 @@ class PhoneCoreBridge(
                         result.success(emptyList<String>())
                     }
                 }
+                "reportBatchScanStatus" -> {
+                    val value = call.argument<String>("value").orEmpty()
+                    val ok = call.argument<Boolean>("ok") ?: true
+                    val message = call.argument<String>("message").orEmpty()
+                    QrScanActivity.activeInstance?.onBatchImportFeedback(value, ok, message)
+                    result.success(null)
+                }
                 "loadHistory" -> {
                     result.success(historyPrefs().getString("call_history", "[]"))
                 }
@@ -245,6 +252,9 @@ class PhoneCoreBridge(
                 }
                 else -> result.notImplemented()
             }
+        } catch (error: SipCapacityExceededException) {
+            Log.w("PhoneCoreBridge", "${call.method} capacity rejected: ${error.message}")
+            result.error("SIP_CAPACITY_EXCEEDED", error.message ?: "capacity limit exceeded", null)
         } catch (error: Exception) {
             Log.e("PhoneCoreBridge", "${call.method} failed: ${error.message}")
             result.error("PJSIP_ERROR", error.message ?: "native core error", null)

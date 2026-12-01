@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -65,32 +67,80 @@ Future<void> scanAndBindBatchProvisioning(
   }
 
   _scanInFlight = true;
+  final processedRaw = <String>{};
+  BatchProvisioningSummary? summary;
+  var queue = Future<void>.value();
+  var subCancelled = false;
+  late final StreamSubscription<String> sub;
+  sub = controller.batchQrScans.listen((raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || !processedRaw.add(trimmed)) return;
+    queue = queue.then((_) async {
+      final res = await controller.importProvisioningBatch([trimmed]);
+      summary = summary == null ? res : _appendBatchSummaries(summary!, res);
+      final ok = res.totalAccounts > 0 &&
+          res.failures.isEmpty &&
+          res.tlsFailedUrls.isEmpty;
+      final message = ok
+          ? '已绑定 ${res.totalAccounts} 个号码，继续扫下一批或点完成'
+          : res.tlsFailedUrls.isNotEmpty
+              ? '检测到内网自签证书，结束扫码后统一确认'
+              : (res.failures.isNotEmpty
+                  ? res.failures.first
+                  : '未识别到可绑定号码，请重试');
+      await controller.reportBatchScanStatus(
+        trimmed,
+        ok: ok,
+        message: message,
+      );
+    });
+  });
+
+  void cancelSub() {
+    if (subCancelled) return;
+    subCancelled = true;
+    unawaited(sub.cancel());
+  }
+
   try {
     final rawItems = await controller.scanQrCodes();
+    cancelSub();
+    await queue;
     if (!context.mounted) return;
-    if (rawItems.isEmpty) {
+
+    final remaining = [
+      for (final item in rawItems)
+        if (item.trim().isNotEmpty && processedRaw.add(item.trim())) item.trim(),
+    ];
+    if (remaining.isNotEmpty) {
+      final rest = await controller.importProvisioningBatch(remaining);
+      summary = summary == null ? rest : _appendBatchSummaries(summary!, rest);
+    }
+    if (!context.mounted) return;
+
+    final current = summary;
+    if (current == null) {
       if (!shouldUseNativeCore()) {
         await showProvisioningSheet(context, controller);
       }
       return;
     }
 
-    var summary = await controller.importProvisioningBatch(rawItems);
-    if (!context.mounted) return;
-
-    if (summary.tlsFailedUrls.isNotEmpty) {
+    var finalSummary = current;
+    if (finalSummary.tlsFailedUrls.isNotEmpty) {
       final trustLan = await _confirmTrustSelfSignedLan(context);
       if (trustLan == true && context.mounted) {
         final retried = await controller.importProvisioningBatch(
-          summary.tlsFailedUrls,
+          finalSummary.tlsFailedUrls,
           allowSelfSignedLan: true,
         );
-        summary = _mergeBatchSummaries(summary, retried);
+        finalSummary = _mergeBatchSummaries(finalSummary, retried);
       }
     }
     if (!context.mounted) return;
-    await _showBatchSummaryFeedback(context, controller, summary);
+    await _showBatchSummaryFeedback(context, controller, finalSummary);
   } finally {
+    cancelSub();
     _scanInFlight = false;
     _lastScanFinishedAt = DateTime.now();
   }
@@ -115,6 +165,21 @@ Future<bool?> _confirmTrustSelfSignedLan(BuildContext context) {
         ),
       ],
     ),
+  );
+}
+
+BatchProvisioningSummary _appendBatchSummaries(
+  BatchProvisioningSummary acc,
+  BatchProvisioningSummary next,
+) {
+  return BatchProvisioningSummary(
+    addedCount: acc.addedCount + next.addedCount,
+    updatedCount: acc.updatedCount + next.updatedCount,
+    totalAccounts: acc.totalAccounts + next.totalAccounts,
+    boundNumbers: [...acc.boundNumbers, ...next.boundNumbers],
+    failures: [...acc.failures, ...next.failures],
+    tlsFailedUrls: [...acc.tlsFailedUrls, ...next.tlsFailedUrls],
+    failedInputs: [...acc.failedInputs, ...next.failedInputs],
   );
 }
 
@@ -281,6 +346,15 @@ Future<void> _importScannedUrl(
             controller,
             initialText: url,
             initialError: retryError.message,
+          );
+          return;
+        } catch (retryError) {
+          if (!context.mounted) return;
+          await showProvisioningSheet(
+            context,
+            controller,
+            initialText: url,
+            initialError: '$retryError',
           );
           return;
         }

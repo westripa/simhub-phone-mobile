@@ -1,3 +1,8 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:phone/core/provisioning.dart';
 import 'package:phone/models/phone_models.dart';
@@ -267,4 +272,107 @@ passwd=secret-pass
     expect(configs[1].accountKey, 'd_dev0123456789a@sip.example.test#+15550001002');
     expect(configs[0].toMap()['multiplex'], isTrue);
   });
+
+  test('fetchProvisioningUrl surfaces distinct single-use consumed and expired errors', () async {
+    Future<void> expectError(String code, String expectedMessage) async {
+      await expectLater(
+        () => fetchProvisioningUrl(
+          'https://gateway.example.test/api/v1/provisioning/tok-1',
+          clientFactory: () => _FakeHttpClient(
+            410,
+            jsonEncode({
+              'error': {'code': code, 'message': code},
+            }),
+          ),
+        ),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            expectedMessage,
+          ),
+        ),
+      );
+    }
+
+    await expectError('PROVISIONING_CONSUMED', '该二维码已被扫描使用，请在平台重新生成。');
+    await expectError('PROVISIONING_EXPIRED', '配网链接已过期，请在平台重新生成。');
+  });
+}
+
+class _FakeHttpClient implements HttpClient {
+  _FakeHttpClient(this.statusCode, this.body);
+
+  final int statusCode;
+  final String body;
+
+  @override
+  Duration? connectionTimeout;
+
+  @override
+  set badCertificateCallback(
+    bool Function(X509Certificate cert, String host, int port)? callback,
+  ) {}
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async =>
+      _FakeHttpClientRequest(statusCode, body);
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeHttpClientRequest implements HttpClientRequest {
+  _FakeHttpClientRequest(this.statusCode, this.body);
+
+  final int statusCode;
+  final String body;
+
+  @override
+  final HttpHeaders headers = _FakeHttpHeaders();
+
+  @override
+  Future<HttpClientResponse> close() async =>
+      _FakeHttpClientResponse(statusCode, body);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeHttpHeaders implements HttpHeaders {
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeHttpClientResponse extends Stream<List<int>>
+    implements HttpClientResponse {
+  _FakeHttpClientResponse(this.statusCode, this.body);
+
+  @override
+  final int statusCode;
+  final String body;
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    return Stream<List<int>>.value(Uint8List.fromList(utf8.encode(body))).listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

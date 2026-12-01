@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:phone/core/fake_phone_core.dart';
@@ -5,6 +8,7 @@ import 'package:phone/core/phone_core.dart';
 import 'package:phone/main.dart';
 import 'package:phone/screens/active_call_page.dart';
 import 'package:phone/screens/dialer_page.dart';
+import 'package:phone/screens/provisioning_sheet.dart';
 import 'package:phone/state/phone_controller.dart';
 
 void _setPhoneViewport(WidgetTester tester) {
@@ -128,4 +132,86 @@ void main() {
 
     expect(find.text('对方正忙或已拒接 · 9202'), findsNothing);
   });
+
+  testWidgets('scanAndBindBatchProvisioning imports live stream once and reports feedback', (tester) async {
+    _setPhoneViewport(tester);
+    final scanCompleter = Completer<List<String>>();
+    final core = _StreamingBatchFakeCore(scanCompleter);
+    final controller = PhoneController(core: core);
+    addTearDown(controller.dispose);
+    await controller.start();
+
+    late BuildContext capturedContext;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) {
+              capturedContext = context;
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      ),
+    );
+
+    final payload = jsonEncode({
+      'mode': 'device',
+      'sip_proxy': '<sip:sip.example.test:5061;transport=tls>;lr',
+      'accounts': [
+        {
+          'slot': 0,
+          'sip_username': 'd_live001',
+          'authorization_username': 'd_live001',
+          'number': '+15550001001',
+          'domain': 'sip.example.test',
+          'ha1': '0123456789abcdef0123456789abcdef',
+          'multiplex': true,
+        },
+        {
+          'slot': 1,
+          'sip_username': 'd_live001',
+          'authorization_username': 'd_live001',
+          'number': '+15550001002',
+          'domain': 'sip.example.test',
+          'ha1': '0123456789abcdef0123456789abcdef',
+          'multiplex': true,
+        },
+      ],
+    });
+
+    var flowDone = false;
+    unawaited(
+      scanAndBindBatchProvisioning(capturedContext, controller).whenComplete(() {
+        flowDone = true;
+      }),
+    );
+    await tester.pump();
+
+    core.emitBatchQrScan(payload);
+    await tester.pump();
+    await tester.pump();
+
+    expect(controller.accounts, hasLength(2));
+    expect(core.reportedBatchStatuses, hasLength(1));
+    expect(core.reportedBatchStatuses.single.ok, isTrue);
+
+    scanCompleter.complete([payload]);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(flowDone, isTrue);
+    expect(controller.accounts, hasLength(2));
+    expect(core.reportedBatchStatuses, hasLength(1));
+    expect(find.textContaining('已绑定 2 个号码'), findsOneWidget);
+  });
+}
+
+class _StreamingBatchFakeCore extends FakePhoneCore {
+  _StreamingBatchFakeCore(this._completer);
+
+  final Completer<List<String>> _completer;
+
+  @override
+  Future<List<String>> scanQrCodes() => _completer.future;
 }

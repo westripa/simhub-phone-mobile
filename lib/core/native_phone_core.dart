@@ -20,8 +20,9 @@ class PhoneCoreException implements Exception {
 /// - MethodChannel `simhub.phone/core`: loadAccounts, upsertAccounts,
 ///   updateAccountMeta, setAccountEnabled, removeAccount, selectDefaultAccount,
 ///   dial, answer, hangup, setMute, setHold, setAudioRoute, sendDtmf,
-///   scanQrCode, scanQrCodes.
-/// - EventChannel `simhub.phone/events`: accounts, registration, call, audioRoute.
+///   scanQrCode, scanQrCodes, reportBatchScanStatus.
+/// - EventChannel `simhub.phone/events`: accounts, registration, call,
+///   audioRoute, qr_scan_item.
 class NativePhoneCore implements PhoneCore {
   NativePhoneCore({
     MethodChannel? methodChannel,
@@ -36,6 +37,7 @@ class NativePhoneCore implements PhoneCore {
   final _calls = StreamController<CoreCall?>.broadcast();
   final _callEnded = StreamController<CallEndInfo>.broadcast();
   final _audioRoute = StreamController<AudioRoute>.broadcast();
+  final _batchQrScans = StreamController<String>.broadcast();
   StreamSubscription<dynamic>? _eventsSub;
 
   @override
@@ -52,6 +54,9 @@ class NativePhoneCore implements PhoneCore {
 
   @override
   Stream<AudioRoute> get audioRoute => _audioRoute.stream;
+
+  @override
+  Stream<String> get batchQrScans => _batchQrScans.stream;
 
   void _ensureListening() {
     _eventsSub ??= _events.receiveBroadcastStream().listen(
@@ -86,6 +91,23 @@ class NativePhoneCore implements PhoneCore {
   Future<List<CoreAccountState>> loadAccounts() async {
     _ensureListening();
     final raw = await _invoke<List<Object?>>('loadAccounts');
+    return _decodeAndEmitAccounts(raw);
+  }
+
+  @override
+  Future<List<CoreAccountState>> upsertAccounts(
+    List<SipAccountConfig> configs, {
+    bool registerNow = true,
+  }) async {
+    _ensureListening();
+    final raw = await _invoke<List<Object?>>('upsertAccounts', {
+      'accounts': [for (final cfg in configs) cfg.toMap()],
+      'register_now': registerNow,
+    });
+    return _decodeAndEmitAccounts(raw);
+  }
+
+  List<CoreAccountState> _decodeAndEmitAccounts(List<Object?>? raw) {
     if (raw == null) return const [];
     final list = <CoreAccountState>[];
     for (final item in raw) {
@@ -93,18 +115,6 @@ class NativePhoneCore implements PhoneCore {
     }
     _accounts.add(list);
     return list;
-  }
-
-  @override
-  Future<void> upsertAccounts(
-    List<SipAccountConfig> configs, {
-    bool registerNow = true,
-  }) {
-    _ensureListening();
-    return _invoke<void>('upsertAccounts', {
-      'accounts': [for (final cfg in configs) cfg.toMap()],
-      'register_now': registerNow,
-    });
   }
 
   @override
@@ -169,12 +179,26 @@ class NativePhoneCore implements PhoneCore {
 
   @override
   Future<List<String>> scanQrCodes() async {
+    _ensureListening();
     final raw = await _invoke<List<Object?>>('scanQrCodes');
     if (raw == null) return const [];
     return [
       for (final item in raw)
         if ('${item ?? ''}'.trim().isNotEmpty) '${item ?? ''}'.trim(),
     ];
+  }
+
+  @override
+  Future<void> reportBatchScanStatus(
+    String raw, {
+    required bool ok,
+    required String message,
+  }) {
+    return _invoke<void>('reportBatchScanStatus', {
+      'value': raw,
+      'ok': ok,
+      'message': message,
+    });
   }
 
   Future<T?> _invoke<T>(String method, [Map<String, Object?>? arguments]) async {
@@ -235,6 +259,9 @@ class NativePhoneCore implements PhoneCore {
           orElse: () => AudioRoute.earpiece,
         );
         _audioRoute.add(route);
+      case 'qr_scan_item':
+        final value = event['value']?.toString().trim() ?? '';
+        if (value.isNotEmpty) _batchQrScans.add(value);
     }
   }
 
@@ -246,5 +273,6 @@ class NativePhoneCore implements PhoneCore {
     await _calls.close();
     await _callEnded.close();
     await _audioRoute.close();
+    await _batchQrScans.close();
   }
 }

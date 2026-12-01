@@ -1,5 +1,9 @@
 import '../models/phone_models.dart';
 
+/// Matches Android native libpjsua2.so compile-time PJSUA_MAX_ACC = 8.
+/// `device` multiplex mode shares 1 SIP transport across 512+ numbers.
+const int maxLiveSipTransports = 8;
+
 enum CoreRegistration { unregistered, registering, registered, failed }
 
 enum AudioRoute { earpiece, speaker, bluetooth }
@@ -140,6 +144,10 @@ class CoreAccountState {
 
   String get displayNumber =>
       phoneNumber.trim().isNotEmpty ? phoneNumber.trim() : username;
+
+  String get sipTransportKey => multiplex
+      ? 'mux|$username|$authUsername|$domain|$realm|$registrarUri|$transport|$srtp'
+      : accountKey;
 
   PhoneLine toPhoneLine() {
     final status = switch (registration) {
@@ -394,13 +402,14 @@ abstract class PhoneCore {
   Stream<CoreCall?> get calls;
   Stream<CallEndInfo> get callEnded;
   Stream<AudioRoute> get audioRoute;
+  Stream<String> get batchQrScans => const Stream.empty();
 
   Future<void> initialize(SipConfig config);
   Future<void> register();
   Future<void> unregister();
 
   Future<List<CoreAccountState>> loadAccounts();
-  Future<void> upsertAccounts(
+  Future<List<CoreAccountState>> upsertAccounts(
     List<SipAccountConfig> configs, {
     bool registerNow = true,
   });
@@ -422,5 +431,10 @@ abstract class PhoneCore {
   Future<void> sendDtmf(String digit);
   Future<String?> scanQrCode();
   Future<List<String>> scanQrCodes();
+  Future<void> reportBatchScanStatus(
+    String raw, {
+    required bool ok,
+    required String message,
+  }) async {}
   Future<void> dispose();
 }

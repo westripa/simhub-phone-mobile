@@ -82,20 +82,32 @@ data class StoredSipAccount(
     )
 }
 
+internal class SipCapacityExceededException(
+    val projected: Int,
+    val limit: Int,
+) : IllegalStateException(
+        "无法绑定：本次操作需要同时维持 $projected 条底层 SIP 通道，超过手机端上限（$limit 条），已拒绝本次绑定且未保存任何号码。请改用设备复用模式（device）或先移除部分旧账号。",
+    )
+
 /**
  * Persists SIP account metadata in private SharedPreferences while sealing HA1
  * and password secrets with an AndroidKeyStore AES-256-GCM key.
  */
 internal object PhoneAccountStore {
+    // Bundled libpjsua2.so (arm64-v8a / x86_64) is compiled with PJSUA_MAX_ACC=8;
+    // exceeding 8 distinct live SIP transports triggers a native assertion abort.
+    const val MAX_LIVE_SIP_TRANSPORTS = 8
     private const val TAG = "PhoneAccountStore"
     private const val PREFS_NAME = "simhub_phone_accounts"
     private const val KEY_ACCOUNTS = "accounts_v1"
+    private const val KEY_SECRETS_V2 = "account_secrets_v2"
     private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
     private const val KEY_ALIAS = "simhub_phone_cred_aes_v1"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val GCM_TAG_BITS = 128
 
     private val lock = Any()
+    @Volatile private var cachedSecretKey: SecretKey? = null
 
     fun loadAll(context: Context): List<StoredSipAccount> = synchronized(lock) {
         loadLocked(context)
@@ -104,10 +116,14 @@ internal object PhoneAccountStore {
     fun upsert(context: Context, rawList: List<Map<*, *>>): List<StoredSipAccount> =
         synchronized(lock) {
             val current = loadLocked(context).toMutableList()
+            val indexByKey = HashMap<String, Int>(current.size + rawList.size)
+            for (i in current.indices) {
+                indexByKey[current[i].accountKey] = i
+            }
             for (raw in rawList) {
                 val parsed = parseIncomingAccount(raw) ?: continue
-                val existingIdx = current.indexOfFirst { it.accountKey == parsed.accountKey }
-                if (existingIdx >= 0) {
+                val existingIdx = indexByKey[parsed.accountKey]
+                if (existingIdx != null) {
                     val existing = current[existingIdx]
                     val keepExistingSecret = !parsed.hasCredential && existing.hasCredential
                     current[existingIdx] = parsed.copy(
@@ -119,9 +135,14 @@ internal object PhoneAccountStore {
                     )
                 } else {
                     current.add(parsed.copy(isDefault = current.isEmpty()))
+                    indexByKey[parsed.accountKey] = current.size - 1
                 }
             }
             val normalized = normalizeDefaults(current)
+            val projected = countLiveTransports(normalized)
+            if (projected > MAX_LIVE_SIP_TRANSPORTS) {
+                throw SipCapacityExceededException(projected, MAX_LIVE_SIP_TRANSPORTS)
+            }
             saveLocked(context, normalized)
             normalized
         }
@@ -154,8 +175,24 @@ internal object PhoneAccountStore {
         val updated = loadLocked(context).map { item ->
             if (item.accountKey == accountKey) item.copy(enabled = enabled) else item
         }
+        if (enabled) {
+            val projected = countLiveTransports(updated)
+            if (projected > MAX_LIVE_SIP_TRANSPORTS) {
+                throw SipCapacityExceededException(projected, MAX_LIVE_SIP_TRANSPORTS)
+            }
+        }
         saveLocked(context, updated)
         updated
+    }
+
+    private fun countLiveTransports(list: List<StoredSipAccount>): Int {
+        val keys = HashSet<String>()
+        for (acc in list) {
+            if (acc.enabled && acc.hasCredential) {
+                keys.add(acc.sipTransportKey())
+            }
+        }
+        return keys.size
     }
 
     fun selectDefault(context: Context, accountKey: String): List<StoredSipAccount> =
@@ -226,6 +263,7 @@ internal object PhoneAccountStore {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(KEY_ACCOUNTS, null) ?: return emptyList()
         val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val secretsLookup = loadSecretsMap(prefs.getString(KEY_SECRETS_V2, null).orEmpty())
         val out = mutableListOf<StoredSipAccount>()
         for (i in 0 until array.length()) {
             val obj = array.optJSONObject(i) ?: continue
@@ -233,7 +271,12 @@ internal object PhoneAccountStore {
             val domain = obj.optString("domain", "").trim()
             val registrar = obj.optString("registrar_uri", "").trim()
             if (username.isEmpty() || domain.isEmpty() || registrar.isEmpty()) continue
-            val (ha1, password) = decryptSecret(obj.optString("secret", ""))
+            val secretRef = obj.optString("secret_ref", "")
+            val (ha1, password) = if (secretRef.isNotEmpty() && secretsLookup.containsKey(secretRef)) {
+                secretsLookup.getValue(secretRef)
+            } else {
+                decryptSecret(obj.optString("secret", ""))
+            }
             out.add(
                 StoredSipAccount(
                     accountKey = obj.optString("account_key", "$username@$domain"),
@@ -263,7 +306,25 @@ internal object PhoneAccountStore {
 
     private fun saveLocked(context: Context, list: List<StoredSipAccount>) {
         val array = JSONArray()
+        val refByCred = LinkedHashMap<String, String>()
+        val secretsObj = JSONObject()
         for (acc in list) {
+            val secretRef = if (acc.ha1.isEmpty() && acc.password.isEmpty()) {
+                ""
+            } else {
+                val credKey = "${acc.ha1}\u0000${acc.password}"
+                refByCred.getOrPut(credKey) {
+                    val ref = "s${refByCred.size}"
+                    secretsObj.put(
+                        ref,
+                        JSONObject().apply {
+                            put("ha1", acc.ha1)
+                            put("password", acc.password)
+                        },
+                    )
+                    ref
+                }
+            }
             val obj = JSONObject().apply {
                 put("account_key", acc.accountKey)
                 put("username", acc.username)
@@ -282,44 +343,72 @@ internal object PhoneAccountStore {
                 put("allow_self_signed_tls", acc.allowSelfSignedTls)
                 put("null_audio", acc.nullAudio)
                 put("multiplex", acc.multiplex)
-                put("secret", encryptSecret(acc.ha1, acc.password))
+                if (secretRef.isNotEmpty()) {
+                    put("secret_ref", secretRef)
+                }
             }
             array.put(obj)
         }
+        val encryptedSecrets = if (secretsObj.length() > 0) encryptText(secretsObj.toString()) else ""
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_ACCOUNTS, array.toString())
+            .putString(KEY_SECRETS_V2, encryptedSecrets)
             .apply()
     }
 
-    private fun encryptSecret(ha1: String, password: String): String {
-        if (ha1.isEmpty() && password.isEmpty()) return ""
+    private fun loadSecretsMap(encoded: String): Map<String, Pair<String, String>> {
+        if (encoded.isBlank()) return emptyMap()
+        val plain = decryptText(encoded)
+        if (plain.isEmpty()) return emptyMap()
         return runCatching {
-            val payload = JSONObject().apply {
-                put("ha1", ha1)
-                put("password", password)
-            }.toString()
+            val obj = JSONObject(plain)
+            val map = HashMap<String, Pair<String, String>>(obj.length())
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val ref = keys.next()
+                val item = obj.optJSONObject(ref) ?: continue
+                map[ref] = item.optString("ha1", "") to item.optString("password", "")
+            }
+            map
+        }.onFailure { err ->
+            Log.e(TAG, "loadSecretsMap failed", err)
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun encryptText(plain: String): String {
+        if (plain.isEmpty()) return ""
+        return runCatching {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-            val encrypted = cipher.doFinal(payload.toByteArray(Charsets.UTF_8))
+            val encrypted = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
             val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
             val dataB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
             "$ivB64:$dataB64"
         }.onFailure { err ->
-            Log.e(TAG, "encryptSecret failed", err)
+            Log.e(TAG, "encryptText failed", err)
         }.getOrDefault("")
     }
 
-    private fun decryptSecret(encoded: String): Pair<String, String> {
-        if (encoded.isBlank()) return "" to ""
+    private fun decryptText(encoded: String): String {
+        if (encoded.isBlank()) return ""
         val parts = encoded.split(":", limit = 2)
-        if (parts.size != 2) return "" to ""
+        if (parts.size != 2) return ""
         return runCatching {
             val iv = Base64.decode(parts[0], Base64.NO_WRAP)
             val data = Base64.decode(parts[1], Base64.NO_WRAP)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            val plain = String(cipher.doFinal(data), Charsets.UTF_8)
+            String(cipher.doFinal(data), Charsets.UTF_8)
+        }.onFailure { err ->
+            Log.e(TAG, "decryptText failed", err)
+        }.getOrDefault("")
+    }
+
+    private fun decryptSecret(encoded: String): Pair<String, String> {
+        val plain = decryptText(encoded)
+        if (plain.isEmpty()) return "" to ""
+        return runCatching {
             val obj = JSONObject(plain)
             obj.optString("ha1", "") to obj.optString("password", "")
         }.onFailure { err ->
@@ -328,9 +417,13 @@ internal object PhoneAccountStore {
     }
 
     private fun getOrCreateSecretKey(): SecretKey {
+        cachedSecretKey?.let { return it }
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
+        if (existing != null) {
+            cachedSecretKey = existing
+            return existing
+        }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
         generator.init(
             KeyGenParameterSpec.Builder(
@@ -342,6 +435,6 @@ internal object PhoneAccountStore {
                 .setKeySize(256)
                 .build(),
         )
-        return generator.generateKey()
+        return generator.generateKey().also { cachedSecretKey = it }
     }
 }

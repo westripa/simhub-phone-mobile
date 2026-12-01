@@ -58,6 +58,8 @@ class QrScanActivity : Activity() {
         private const val DUPLICATE_DEBOUNCE_MS = 1200L
         const val EXTRA_BATCH_MODE = "BATCH_MODE"
         const val EXTRA_SCAN_RESULTS = "SCAN_RESULTS"
+        @Volatile
+        var activeInstance: QrScanActivity? = null
     }
 
     private lateinit var textureView: TextureView
@@ -65,6 +67,8 @@ class QrScanActivity : Activity() {
     private val decodedOnce = AtomicBoolean(false)
     private val scanLock = Any()
     private val scannedItems = LinkedHashSet<String>()
+    private val dispatchedItems = HashSet<String>()
+    private var importedBatchCount: Int = 0
     private var lastDuplicateText: String? = null
     private var lastDuplicateAtMs: Long = 0L
 
@@ -107,6 +111,7 @@ class QrScanActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        activeInstance = this
         batchMode = intent?.getBooleanExtra(EXTRA_BATCH_MODE, false) == true
         setContentView(buildContentView())
     }
@@ -134,10 +139,27 @@ class QrScanActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         cameraClosingOrPaused = true
         closeCamera()
         stopBackgroundThread()
         super.onDestroy()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (batchMode) {
+            val items = synchronized(scanLock) { ArrayList(scannedItems) }
+            if (items.isNotEmpty() || importedBatchCount > 0) {
+                setResult(
+                    RESULT_OK,
+                    Intent().putStringArrayListExtra(EXTRA_SCAN_RESULTS, items),
+                )
+            }
+        }
+        super.onBackPressed()
     }
 
     override fun onRequestPermissionsResult(
@@ -417,6 +439,7 @@ class QrScanActivity : Activity() {
                 total = scannedItems.size
             } else {
                 scannedItems.add(clean)
+                dispatchedItems.add(clean)
                 lastDuplicateText = clean
                 lastDuplicateAtMs = nowMs
                 added = true
@@ -427,13 +450,14 @@ class QrScanActivity : Activity() {
         val costMs = SystemClock.elapsedRealtime() - decodeStartMs
         if (added) {
             Log.i(TAG, "batch QR queued count=$total cost=${costMs}ms len=${clean.length}")
+            PhoneRuntime.onQrScannedItem(clean)
         }
 
         runOnUiThread {
             if (added) {
                 textureView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                 flashViewfinder(success = true)
-                updateBatchUi(total, status = "已加入队列（共 $total 个），继续对准下一个或点击完成")
+                updateBatchUi(total, status = "已扫第 $total 个码，正在后台绑定…")
             } else if (duplicate) {
                 flashViewfinder(success = false)
                 updateBatchUi(total, status = "该二维码已扫描（共 $total 个），请换下一个")
@@ -604,19 +628,22 @@ class QrScanActivity : Activity() {
                 setPadding(pH, pV, pH, pV)
                 setOnClickListener {
                     var remaining = 0
+                    var blocked = false
                     synchronized(scanLock) {
                         val last = scannedItems.lastOrNull()
-                        if (last != null) {
+                        if (last != null && dispatchedItems.contains(last)) {
+                            blocked = true
+                        } else if (last != null) {
                             scannedItems.remove(last)
                         }
                         remaining = scannedItems.size
                     }
                     updateBatchUi(
                         remaining,
-                        status = if (remaining > 0) {
-                            "已撤销上一个，当前已扫 $remaining 个"
-                        } else {
-                            "已清空队列，请对准二维码开始扫描"
+                        status = when {
+                            blocked -> "该码已提交绑定，无法撤销"
+                            remaining > 0 -> "已撤销上一个，当前已扫 $remaining 个"
+                            else -> "已清空队列，请对准二维码开始扫描"
                         },
                     )
                 }
@@ -633,8 +660,10 @@ class QrScanActivity : Activity() {
                 val pV = dp(8)
                 setPadding(pH, pV, pH, pV)
                 setOnClickListener {
-                    val items = synchronized(scanLock) { ArrayList(scannedItems) }
-                    if (items.isEmpty()) {
+                    val (items, doneCount) = synchronized(scanLock) {
+                        ArrayList(scannedItems) to importedBatchCount
+                    }
+                    if (items.isEmpty() && doneCount == 0) {
                         setResult(RESULT_CANCELED)
                     } else {
                         setResult(
@@ -704,17 +733,66 @@ class QrScanActivity : Activity() {
         }, 260L)
     }
 
+    fun onBatchImportFeedback(raw: String, ok: Boolean, message: String) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val (total, doneCount, canUndo) = synchronized(scanLock) {
+                if (ok) {
+                    importedBatchCount += 1
+                } else {
+                    scannedItems.remove(raw)
+                    dispatchedItems.remove(raw)
+                    lastDuplicateText = null
+                }
+                val last = scannedItems.lastOrNull()
+                Triple(
+                    scannedItems.size,
+                    importedBatchCount,
+                    last != null && !dispatchedItems.contains(last),
+                )
+            }
+            flashViewfinder(success = ok)
+            if (::titleView.isInitialized) {
+                titleView.text = if (doneCount > 0) {
+                    "连续批量扫码 (已导入 $doneCount 批)"
+                } else {
+                    "连续批量扫码 ($total)"
+                }
+            }
+            if (::hintView.isInitialized) {
+                hintView.text = message.ifBlank {
+                    if (ok) "第 $doneCount 批已导入，可继续对准下一批" else "导入失败，可重新扫描该二维码"
+                }
+            }
+            undoButton?.isEnabled = canUndo
+            doneButton?.apply {
+                val activeCount = if (doneCount > 0) doneCount else total
+                text = if (doneCount > 0) "完成 ($doneCount 批)" else "完成导入 ($total)"
+                isEnabled = activeCount > 0
+            }
+        }
+    }
+
     private fun updateBatchUi(count: Int, status: String) {
+        val (doneCount, canUndo) = synchronized(scanLock) {
+            val last = scannedItems.lastOrNull()
+            importedBatchCount to (last != null && !dispatchedItems.contains(last))
+        }
         if (::titleView.isInitialized) {
-            titleView.text = "连续批量扫码 ($count)"
+            titleView.text = if (doneCount > 0) {
+                "连续批量扫码 (已导入 $doneCount 批)"
+            } else {
+                "连续批量扫码 ($count)"
+            }
         }
         if (::hintView.isInitialized) {
             hintView.text = status
         }
-        undoButton?.isEnabled = count > 0
+        undoButton?.isEnabled = canUndo
         doneButton?.apply {
-            text = "完成导入 ($count)"
-            isEnabled = count > 0
+            val activeCount = if (doneCount > 0) doneCount else count
+            text = if (doneCount > 0) "完成 ($doneCount 批)" else "完成导入 ($count)"
+            isEnabled = activeCount > 0
         }
     }
 

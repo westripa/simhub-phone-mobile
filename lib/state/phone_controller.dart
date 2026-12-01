@@ -192,8 +192,7 @@ class PhoneController extends ChangeNotifier {
     if (loaded.isEmpty) {
       final seed = buildSeedAccountFromEnv();
       if (seed != null) {
-        await _core.upsertAccounts([seed], registerNow: true);
-        loaded = await _core.loadAccounts();
+        loaded = await _core.upsertAccounts([seed], registerNow: true);
       }
     }
 
@@ -335,7 +334,26 @@ class PhoneController extends ChangeNotifier {
 
     final configs = collected.values.toList();
     if (configs.isNotEmpty) {
-      await upsertSipAccounts(configs);
+      try {
+        await upsertSipAccounts(configs);
+      } catch (err) {
+        failures.add('$err');
+        final existingFailed = failedInputs.toSet();
+        for (final rawItem in seenInputs) {
+          if (existingFailed.add(rawItem)) {
+            failedInputs.add(rawItem);
+          }
+        }
+        return BatchProvisioningSummary(
+          addedCount: 0,
+          updatedCount: 0,
+          totalAccounts: 0,
+          boundNumbers: const [],
+          failures: failures,
+          tlsFailedUrls: tlsFailedUrls,
+          failedInputs: failedInputs,
+        );
+      }
     }
 
     var addedCount = 0;
@@ -375,8 +393,7 @@ class PhoneController extends ChangeNotifier {
 
   Future<void> upsertSipAccounts(List<SipAccountConfig> configs) async {
     if (configs.isEmpty) return;
-    await _core.upsertAccounts(configs, registerNow: true);
-    final refreshed = await _core.loadAccounts();
+    final refreshed = await _core.upsertAccounts(configs, registerNow: true);
     _applyAccounts(refreshed);
     demoMode = false;
     _syncAggregateRegistration();
@@ -439,6 +456,15 @@ class PhoneController extends ChangeNotifier {
   Future<String?> scanQrCode() => _core.scanQrCode();
 
   Future<List<String>> scanQrCodes() => _core.scanQrCodes();
+
+  Stream<String> get batchQrScans => _core.batchQrScans;
+
+  Future<void> reportBatchScanStatus(
+    String raw, {
+    required bool ok,
+    required String message,
+  }) =>
+      _core.reportBatchScanStatus(raw, ok: ok, message: message);
 
   void dismissCallNotice() {
     if (callNotice == null) return;

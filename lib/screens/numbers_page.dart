@@ -24,6 +24,14 @@ class NumbersPage extends StatefulWidget {
 
 class _NumbersPageState extends State<NumbersPage> {
   String _selectedGroup = _allGroupsKey;
+  final TextEditingController _searchCtl = TextEditingController();
+  String _query = '';
+
+  @override
+  void dispose() {
+    _searchCtl.dispose();
+    super.dispose();
+  }
 
   Future<void> _editMeta(CoreAccountState acc) async {
     final labelCtl = TextEditingController(text: acc.label);
@@ -90,219 +98,291 @@ class _NumbersPageState extends State<NumbersPage> {
         (_selectedGroup == _allGroupsKey || groupCounts.containsKey(_selectedGroup))
             ? _selectedGroup
             : _allGroupsKey;
-    final visibleAccounts = activeFilter == _allGroupsKey
+    final groupFiltered = activeFilter == _allGroupsKey
         ? accounts
         : accounts
             .where((a) => normalizeAccountGroup(a.group) == activeFilter)
             .toList();
+    final q = _query.trim().toLowerCase();
+    final visibleAccounts = q.isEmpty
+        ? groupFiltered
+        : groupFiltered.where((a) {
+            return a.displayNumber.toLowerCase().contains(q) ||
+                a.label.toLowerCase().contains(q) ||
+                a.group.toLowerCase().contains(q) ||
+                a.username.toLowerCase().contains(q);
+          }).toList();
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
-      children: [
-        Card(
-          color: colors.primaryContainer.withValues(alpha: 0.35),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(18),
-            side: BorderSide(color: colors.primary.withValues(alpha: 0.32)),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.all(16),
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          sliver: SliverToBoxAdapter(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(
-                  accounts.isEmpty ? '扫码绑定第一个号码' : '扫码添加或更新号码',
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
+                Card(
+                  color: colors.primaryContainer.withValues(alpha: 0.35),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(18),
+                    side: BorderSide(color: colors.primary.withValues(alpha: 0.32)),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          accounts.isEmpty ? '扫码绑定第一个号码' : '扫码添加或更新号码',
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '对准网关配网二维码自动识别绑定，支持多号单码、连续批量扫码叠加，内置防误触防抖。',
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: colors.onSurfaceVariant,
+                              ),
+                        ),
+                        const SizedBox(height: 14),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: SizedBox(
+                                height: 46,
+                                child: FilledButton.icon(
+                                  style: FilledButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                                  ),
+                                  onPressed: () => scanAndBindProvisioning(context, ctrl),
+                                  icon: const Icon(Icons.qr_code_scanner, size: 18),
+                                  label: const Text(
+                                    '扫码配置号码',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: SizedBox(
+                                height: 46,
+                                child: FilledButton.tonalIcon(
+                                  style: FilledButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                                  ),
+                                  onPressed: () =>
+                                      scanAndBindBatchProvisioning(context, ctrl),
+                                  icon: const Icon(Icons.burst_mode_outlined, size: 18),
+                                  label: const Text(
+                                    '连续批量扫码',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            TextButton.icon(
+                              onPressed: () => showProvisioningSheet(
+                                context,
+                                ctrl,
+                                initialTab: 0,
+                              ),
+                              icon: const Icon(Icons.link, size: 17),
+                              label: const Text('粘贴配网链接'),
+                            ),
+                            const SizedBox(width: 8),
+                            TextButton.icon(
+                              onPressed: () => showProvisioningSheet(
+                                context,
+                                ctrl,
+                                initialTab: 1,
+                              ),
+                              icon: const Icon(Icons.edit_outlined, size: 17),
+                              label: const Text('手动配置'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  '对准网关配网二维码自动识别绑定，支持多号单码、连续批量扫码叠加，内置防误触防抖。',
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: colors.onSurfaceVariant,
+                if (ctrl.demoMode) ...[
+                  const SizedBox(height: 10),
+                  Card(
+                    color: colors.tertiaryContainer.withValues(alpha: 0.35),
+                    child: ListTile(
+                      dense: true,
+                      leading: Icon(Icons.science_outlined, color: colors.tertiary),
+                      title: const Text('演示模式已开启'),
+                      subtitle: const Text('不会发起真实 SIP 注册，导入配网后将自动退出演示。'),
+                      trailing: TextButton(
+                        onPressed: ctrl.call != null || ctrl.accounts.isEmpty
+                            ? null
+                            : () => ctrl.setDemoMode(false),
+                        child: const Text('退出演示'),
                       ),
-                ),
-                const SizedBox(height: 14),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 18),
                 Row(
                   children: [
-                    Expanded(
-                      child: SizedBox(
-                        height: 46,
-                        child: FilledButton.icon(
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                    Text(
+                      '已绑定号码（${accounts.length}）',
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w600,
                           ),
-                          onPressed: () => scanAndBindProvisioning(context, ctrl),
-                          icon: const Icon(Icons.qr_code_scanner, size: 18),
-                          label: const Text(
-                            '扫码配置号码',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                    ),
+                    const Spacer(),
+                    if (accounts.isNotEmpty && !ctrl.demoMode) ...[
+                      if (accounts.any(
+                        (a) => a.enabled && a.registration != CoreRegistration.registered,
+                      ))
+                        TextButton.icon(
+                          onPressed: () => ctrl.reconnectAll(),
+                          icon: const Icon(Icons.refresh, size: 16),
+                          label: const Text('重新连接'),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
                           ),
+                        ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '${ctrl.onlineCount}/${accounts.where((a) => a.enabled).length} 在线',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: colors.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (accounts.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 28),
+                    child: Center(
+                      child: Text(
+                        '暂无已绑定号码，请先点击上方“扫码配置号码”。',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: colors.onSurfaceVariant,
+                            ),
+                      ),
+                    ),
+                  )
+                else ...[
+                  if (groupCounts.length > 1) ...[
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        ChoiceChip(
+                          label: Text('全部 (${accounts.length})'),
+                          selected: activeFilter == _allGroupsKey,
+                          onSelected: (_) =>
+                              setState(() => _selectedGroup = _allGroupsKey),
+                        ),
+                        for (final entry in groupCounts.entries)
+                          ChoiceChip(
+                            label: Text('${entry.key} (${entry.value})'),
+                            selected: activeFilter == entry.key,
+                            onSelected: (_) =>
+                                setState(() => _selectedGroup = entry.key),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  if (accounts.length > 8) ...[
+                    TextField(
+                      controller: _searchCtl,
+                      onChanged: (value) => setState(() => _query = value),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        prefixIcon: const Icon(Icons.search, size: 18),
+                        suffixIcon: _query.isNotEmpty
+                            ? IconButton(
+                                icon: const Icon(Icons.clear, size: 18),
+                                onPressed: () {
+                                  _searchCtl.clear();
+                                  setState(() => _query = '');
+                                },
+                              )
+                            : null,
+                        hintText: '搜索号码、备注或分组…',
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: SizedBox(
-                        height: 46,
-                        child: FilledButton.tonalIcon(
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
-                          ),
-                          onPressed: () => scanAndBindBatchProvisioning(context, ctrl),
-                          icon: const Icon(Icons.burst_mode_outlined, size: 18),
-                          label: const Text(
-                            '连续批量扫码',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
+                    const SizedBox(height: 10),
+                  ],
+                  if (visibleAccounts.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 20),
+                      child: Center(
+                        child: Text(
+                          '没有匹配的号码',
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: colors.onSurfaceVariant,
+                              ),
                         ),
                       ),
                     ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    TextButton.icon(
-                      onPressed: () => showProvisioningSheet(
-                        context,
-                        ctrl,
-                        initialTab: 0,
-                      ),
-                      icon: const Icon(Icons.link, size: 17),
-                      label: const Text('粘贴配网链接'),
-                    ),
-                    const SizedBox(width: 8),
-                    TextButton.icon(
-                      onPressed: () => showProvisioningSheet(
-                        context,
-                        ctrl,
-                        initialTab: 1,
-                      ),
-                      icon: const Icon(Icons.edit_outlined, size: 17),
-                      label: const Text('手动配置'),
-                    ),
-                  ],
-                ),
+                ],
               ],
             ),
           ),
         ),
-        if (ctrl.demoMode) ...[
-          const SizedBox(height: 10),
-          Card(
-            color: colors.tertiaryContainer.withValues(alpha: 0.35),
-            child: ListTile(
-              dense: true,
-              leading: Icon(Icons.science_outlined, color: colors.tertiary),
-              title: const Text('演示模式已开启'),
-              subtitle: const Text('不会发起真实 SIP 注册，导入配网后将自动退出演示。'),
-              trailing: TextButton(
-                onPressed: ctrl.call != null || ctrl.accounts.isEmpty
-                    ? null
-                    : () => ctrl.setDemoMode(false),
-                child: const Text('退出演示'),
-              ),
-            ),
-          ),
-        ],
-        const SizedBox(height: 18),
-        Row(
-          children: [
-            Text(
-              '已绑定号码（${accounts.length}）',
-              style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w600,
+        if (visibleAccounts.isNotEmpty)
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 28),
+            sliver: SliverList.builder(
+              itemCount: visibleAccounts.length,
+              itemBuilder: (context, index) {
+                final acc = visibleAccounts[index];
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: _AccountTile(
+                    account: acc,
+                    busy: ctrl.call != null,
+                    onTapDefault: () => ctrl.selectDefaultAccount(acc.accountKey),
+                    onAction: (action) async {
+                      switch (action) {
+                        case 'dial':
+                          await ctrl.selectDefaultAccount(acc.accountKey);
+                          widget.onDialWithNumber();
+                        case 'edit':
+                          await _editMeta(acc);
+                        case 'toggle':
+                          try {
+                            await ctrl.setAccountEnabled(acc.accountKey, !acc.enabled);
+                          } catch (error) {
+                            if (!context.mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text('$error')),
+                            );
+                          }
+                        case 'remove':
+                          await ctrl.removeAccount(acc.accountKey);
+                      }
+                    },
                   ),
-            ),
-            const Spacer(),
-            if (accounts.isNotEmpty && !ctrl.demoMode) ...[
-              if (accounts.any(
-                (a) => a.enabled && a.registration != CoreRegistration.registered,
-              ))
-                TextButton.icon(
-                  onPressed: () => ctrl.reconnectAll(),
-                  icon: const Icon(Icons.refresh, size: 16),
-                  label: const Text('重新连接'),
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                  ),
-                ),
-              const SizedBox(width: 4),
-              Text(
-                '${ctrl.onlineCount}/${accounts.where((a) => a.enabled).length} 在线',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: colors.primary,
-                      fontWeight: FontWeight.w600,
-                    ),
-              ),
-            ],
-          ],
-        ),
-        const SizedBox(height: 8),
-        if (accounts.isEmpty)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 28),
-            child: Center(
-              child: Text(
-                '暂无已绑定号码，请先点击上方“扫码配置号码”。',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: colors.onSurfaceVariant,
-                    ),
-              ),
-            ),
-          )
-        else ...[
-          if (groupCounts.length > 1) ...[
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                ChoiceChip(
-                  label: Text('全部 (${accounts.length})'),
-                  selected: activeFilter == _allGroupsKey,
-                  onSelected: (_) =>
-                      setState(() => _selectedGroup = _allGroupsKey),
-                ),
-                for (final entry in groupCounts.entries)
-                  ChoiceChip(
-                    label: Text('${entry.key} (${entry.value})'),
-                    selected: activeFilter == entry.key,
-                    onSelected: (_) =>
-                        setState(() => _selectedGroup = entry.key),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-          ],
-          for (final acc in visibleAccounts) ...[
-            _AccountTile(
-              account: acc,
-              busy: ctrl.call != null,
-              onTapDefault: () => ctrl.selectDefaultAccount(acc.accountKey),
-              onAction: (action) async {
-                switch (action) {
-                  case 'dial':
-                    await ctrl.selectDefaultAccount(acc.accountKey);
-                    widget.onDialWithNumber();
-                  case 'edit':
-                    await _editMeta(acc);
-                  case 'toggle':
-                    await ctrl.setAccountEnabled(acc.accountKey, !acc.enabled);
-                  case 'remove':
-                    await ctrl.removeAccount(acc.accountKey);
-                }
+                );
               },
             ),
-            const SizedBox(height: 8),
-          ],
-        ],
+          ),
       ],
     );
   }

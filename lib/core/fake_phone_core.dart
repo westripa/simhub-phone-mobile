@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../models/phone_models.dart';
+import 'native_phone_core.dart';
 import 'phone_core.dart';
 
 /// In-memory core used in unit/widget tests and local demo mode.
@@ -43,12 +44,14 @@ class FakePhoneCore implements PhoneCore {
   final _calls = StreamController<CoreCall?>.broadcast(sync: true);
   final _callEnded = StreamController<CallEndInfo>.broadcast(sync: true);
   final _audioRoute = StreamController<AudioRoute>.broadcast(sync: true);
+  final _batchQrScans = StreamController<String>.broadcast(sync: true);
 
   final List<CoreAccountState> _accounts = [];
   String? _defaultAccountKey;
   CoreCall? _call;
   bool _disposed = false;
   List<String> queuedBatchQrCodes = const [];
+  final List<({String raw, bool ok, String message})> reportedBatchStatuses = [];
 
   @override
   Stream<CoreRegistration> get registration => _registration.stream;
@@ -102,15 +105,19 @@ class FakePhoneCore implements PhoneCore {
   Future<List<CoreAccountState>> loadAccounts() async => List.unmodifiable(_accounts);
 
   @override
-  Future<void> upsertAccounts(
+  Future<List<CoreAccountState>> upsertAccounts(
     List<SipAccountConfig> configs, {
     bool registerNow = true,
   }) async {
+    final candidate = List<CoreAccountState>.from(_accounts);
+    final indexByKey = <String, int>{
+      for (var i = 0; i < candidate.length; i++) candidate[i].accountKey: i,
+    };
     for (final cfg in configs) {
       final key = cfg.accountKey;
-      final idx = _accounts.indexWhere((a) => a.accountKey == key);
-      if (idx >= 0) {
-        final existing = _accounts[idx];
+      final idx = indexByKey[key];
+      if (idx != null) {
+        final existing = candidate[idx];
         final unchangedTransport = existing.registrarUri == cfg.registrarUri.trim() &&
             existing.transport == cfg.transport.trim().toLowerCase() &&
             existing.srtp == cfg.srtp.trim().toLowerCase() &&
@@ -123,7 +130,7 @@ class FakePhoneCore implements PhoneCore {
                 : (registerNow
                     ? CoreRegistration.registered
                     : existing.registration);
-        _accounts[idx] = existing.copyWith(
+        candidate[idx] = existing.copyWith(
           authUsername: cfg.authUsername.trim(),
           phoneNumber: cfg.phoneNumber.trim().isNotEmpty
               ? cfg.phoneNumber.trim()
@@ -141,7 +148,7 @@ class FakePhoneCore implements PhoneCore {
           clearReason: true,
         );
       } else {
-        _accounts.add(
+        candidate.add(
           CoreAccountState(
             accountKey: key,
             username: cfg.username.trim(),
@@ -155,7 +162,7 @@ class FakePhoneCore implements PhoneCore {
             label: cfg.label.trim(),
             group: normalizeAccountGroup(cfg.group),
             enabled: cfg.enabled,
-            isDefault: _accounts.isEmpty,
+            isDefault: candidate.isEmpty,
             hasCredential: _hasSecret(cfg),
             multiplex: cfg.multiplex,
             registration: (registerNow && cfg.enabled)
@@ -163,11 +170,17 @@ class FakePhoneCore implements PhoneCore {
                 : CoreRegistration.unregistered,
           ),
         );
+        indexByKey[key] = candidate.length - 1;
       }
     }
+    _ensureLiveTransportCapacity(candidate);
+    _accounts
+      ..clear()
+      ..addAll(candidate);
     _normalizeDefault();
     _emitAccounts();
     _emitAggregateRegistration();
+    return List.unmodifiable(_accounts);
   }
 
   @override
@@ -189,14 +202,33 @@ class FakePhoneCore implements PhoneCore {
   Future<void> setAccountEnabled(String accountKey, bool enabled) async {
     final idx = _accounts.indexWhere((a) => a.accountKey == accountKey);
     if (idx < 0) return;
-    _accounts[idx] = _accounts[idx].copyWith(
+    final next = _accounts[idx].copyWith(
       enabled: enabled,
       registration:
           enabled ? CoreRegistration.registered : CoreRegistration.unregistered,
       clearReason: true,
     );
+    if (enabled) {
+      final candidate = List<CoreAccountState>.from(_accounts);
+      candidate[idx] = next;
+      _ensureLiveTransportCapacity(candidate);
+    }
+    _accounts[idx] = next;
     _emitAccounts();
     _emitAggregateRegistration();
+  }
+
+  void _ensureLiveTransportCapacity(List<CoreAccountState> candidate) {
+    final keys = <String>{
+      for (final acc in candidate)
+        if (acc.enabled && acc.hasCredential) acc.sipTransportKey,
+    };
+    if (keys.length > maxLiveSipTransports) {
+      throw PhoneCoreException(
+        'SIP_CAPACITY_EXCEEDED',
+        '无法绑定：本次操作需要同时维持 ${keys.length} 条底层 SIP 通道，超过手机端上限（$maxLiveSipTransports 条），已拒绝本次绑定且未保存任何号码。请改用设备复用模式（device）或先移除部分旧账号。',
+      );
+    }
   }
 
   @override
@@ -316,6 +348,24 @@ class FakePhoneCore implements PhoneCore {
   Future<String?> scanQrCode() async => null;
 
   @override
+  Stream<String> get batchQrScans => _batchQrScans.stream;
+
+  void emitBatchQrScan(String raw) {
+    if (!_disposed && raw.trim().isNotEmpty) {
+      _batchQrScans.add(raw.trim());
+    }
+  }
+
+  @override
+  Future<void> reportBatchScanStatus(
+    String raw, {
+    required bool ok,
+    required String message,
+  }) async {
+    reportedBatchStatuses.add((raw: raw, ok: ok, message: message));
+  }
+
+  @override
   Future<List<String>> scanQrCodes() async => List.unmodifiable(queuedBatchQrCodes);
 
   void simulateIncoming({
@@ -407,5 +457,6 @@ class FakePhoneCore implements PhoneCore {
     await _calls.close();
     await _callEnded.close();
     await _audioRoute.close();
+    await _batchQrScans.close();
   }
 }

@@ -34,4 +34,8 @@ internal object PhoneRuntime {
         PhoneCallService.onCoreEvent(event)
         bridge?.emitFromService(event)
     }
+
+    fun onQrScannedItem(value: String) {
+        bridge?.emitFromService(mapOf("type" to "qr_scan_item", "value" to value))
+    }
 }

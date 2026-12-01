@@ -59,7 +59,8 @@ private data class ManagedAccount(
  */
 class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
     companion object {
-        private const val MAX_LIVE_PJSIP_ACCOUNTS = 128
+        // Synced with PhoneAccountStore.MAX_LIVE_SIP_TRANSPORTS (native PJSUA_MAX_ACC=8).
+        private const val MAX_LIVE_PJSIP_ACCOUNTS = PhoneAccountStore.MAX_LIVE_SIP_TRANSPORTS
         private const val REGISTER_WAVE_BATCH_SIZE = 4
         private const val REGISTER_WAVE_INTERVAL_MS = 60L
     }
@@ -993,7 +994,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         group: List<StoredSipAccount>,
     ): Boolean {
         if (managedAccounts.size >= MAX_LIVE_PJSIP_ACCOUNTS) {
-            val reason = "超过客户端并发账号上限 ($MAX_LIVE_PJSIP_ACCOUNTS)"
+            val reason = "超过客户端底层 SIP 通道上限 ($MAX_LIVE_PJSIP_ACCOUNTS)，请改用设备复用模式 (device)"
             for (member in group) {
                 capacityBlockedAccountKeys.add(member.accountKey)
                 regStates[member.accountKey] = "failed"

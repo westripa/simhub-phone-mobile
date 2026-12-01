@@ -249,6 +249,21 @@ Future<ProvisioningImportResult> fetchProvisioningUrl(
       throw const FormatException('配网链接鉴权失败，请确认网关授权。');
     }
     if (response.statusCode == 404 || response.statusCode == 410) {
+      String? code;
+      try {
+        final decoded = jsonDecode(body);
+        if (decoded is Map) {
+          final errObj = decoded['error'];
+          if (errObj is Map) code = errObj['code']?.toString();
+          code ??= decoded['code']?.toString();
+        }
+      } catch (_) {}
+      if (response.statusCode == 410 && code == 'PROVISIONING_CONSUMED') {
+        throw const FormatException('该二维码已被扫描使用，请在平台重新生成。');
+      }
+      if (code == 'PROVISIONING_EXPIRED') {
+        throw const FormatException('配网链接已过期，请在平台重新生成。');
+      }
       throw const FormatException('配网链接无效或已过期，请在网关重新生成。');
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {

@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:phone/core/call_history_store.dart';
 import 'package:phone/core/fake_phone_core.dart';
+import 'package:phone/core/native_phone_core.dart';
 import 'package:phone/core/phone_core.dart';
 import 'package:phone/core/provisioning.dart';
 import 'package:phone/models/phone_models.dart';
@@ -449,6 +450,96 @@ void main() {
     expect(summary.tlsFailedUrls, ['https://10.20.30.40/t-tls']);
     expect(summary.failures, hasLength(1));
   });
+
+  test('upsertSipAccounts imports 512 device accounts in one round-trip without re-calling loadAccounts', () async {
+    final core = _LoadCountingFakePhoneCore();
+    final controller = PhoneController(core: core, history: []);
+    await controller.start();
+    expect(core.loadAccountsCalls, 1);
+
+    final batch = [
+      for (var i = 0; i < 512; i++)
+        SipAccountConfig(
+          username: 'd_batch512',
+          authUsername: 'd_batch512',
+          phoneNumber: '+1555${(1000000 + i).toString()}',
+          domain: 'sip.example.test',
+          registrarUri: 'sip:sip.example.test:5061;transport=tls',
+          ha1: '0123456789abcdef0123456789abcdef',
+          multiplex: true,
+        ),
+    ];
+
+    await controller.upsertSipAccounts(batch);
+
+    expect(controller.accounts, hasLength(512));
+    expect(core.loadAccountsCalls, 1);
+  });
+
+  test('per_number capacity overflow (>8 live SIP transports) rejects atomically with 0 partial saves', () async {
+    final initial = [
+      for (var i = 0; i < 5; i++) _sampleAccount(username: 'c_init_$i'),
+    ];
+    final core = FakePhoneCore(initialAccounts: initial);
+    final controller = PhoneController(core: core, history: []);
+    await controller.start();
+    expect(controller.accounts, hasLength(5));
+
+    // Batch attempting to add 4 more per_number accounts pushes projected live transports to 9 (> 8):
+    // must reject all-or-nothing, bind 0 accounts, and return the explicit capacity error.
+    final summary = await controller.importProvisioningBatch(
+      ['https://prov.example.invalid/overflow-per-number'],
+      urlFetcher: (url, {bool allowSelfSignedLan = false}) async {
+        return parseProvisioningPayload('''
+{
+  "sip_proxy": "<sip:sip.example.test:5061;transport=tls>;lr",
+  "accounts": [
+    ${[
+          for (var i = 0; i < 4; i++)
+            '{"slot": $i, "sip_username": "c_extra_$i", "domain": "sip.example.test", "ha1": "0123456789abcdef0123456789abcdef"}'
+        ].join(',')}
+  ]
+}
+''');
+      },
+    );
+
+    expect(summary.totalAccounts, 0);
+    expect(summary.addedCount, 0);
+    expect(summary.failures, hasLength(1));
+    expect(summary.failures.single, contains('超过手机端上限（$maxLiveSipTransports 条）'));
+    expect(controller.accounts, hasLength(5));
+
+    // Disabled 9th account can be stored, but enabling all 9th live transport rejects atomically.
+    await controller.upsertSipAccounts([
+      for (var i = 5; i < 8; i++) _sampleAccount(username: 'c_init_$i'),
+      _sampleAccount(username: 'c_disabled_9', enabled: false),
+    ]);
+    expect(controller.accounts, hasLength(9));
+
+    await expectLater(
+      controller.setAccountEnabled('c_disabled_9@sip.example.test', true),
+      throwsA(
+        isA<PhoneCoreException>()
+            .having((e) => e.code, 'code', 'SIP_CAPACITY_EXCEEDED')
+            .having((e) => e.message, 'message', contains('超过手机端上限')),
+      ),
+    );
+    expect(
+      controller.accounts.firstWhere((a) => a.username == 'c_disabled_9').enabled,
+      isFalse,
+    );
+  });
+}
+
+class _LoadCountingFakePhoneCore extends FakePhoneCore {
+  int loadAccountsCalls = 0;
+
+  @override
+  Future<List<CoreAccountState>> loadAccounts() {
+    loadAccountsCalls += 1;
+    return super.loadAccounts();
+  }
 }
 
 class _FailingHangupPhoneCore extends FakePhoneCore {
