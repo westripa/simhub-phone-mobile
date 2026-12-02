@@ -393,6 +393,58 @@ class CallEndInfo {
   final bool localHangup;
 }
 
+class BackgroundReadiness {
+  const BackgroundReadiness({
+    required this.supported,
+    required this.notificationsEnabled,
+    required this.fullScreenIntentAllowed,
+    required this.ignoringBatteryOptimizations,
+    required this.incomingChannelReady,
+    this.manufacturer = '',
+  });
+
+  final bool supported;
+  final bool notificationsEnabled;
+  final bool fullScreenIntentAllowed;
+  final bool ignoringBatteryOptimizations;
+  final bool incomingChannelReady;
+  final String manufacturer;
+
+  bool get allReady =>
+      !supported ||
+      (notificationsEnabled &&
+          fullScreenIntentAllowed &&
+          ignoringBatteryOptimizations &&
+          incomingChannelReady);
+
+  bool get needsOemPermissionHint {
+    final m = manufacturer.trim().toLowerCase();
+    return const {
+      'xiaomi',
+      'redmi',
+      'poco',
+      'oppo',
+      'realme',
+      'oneplus',
+      'vivo',
+      'iqoo',
+      'huawei',
+      'honor',
+    }.contains(m);
+  }
+
+  static BackgroundReadiness fromMap(Map<Object?, Object?> map) =>
+      BackgroundReadiness(
+        supported: map['supported'] == true,
+        notificationsEnabled: map['notifications_enabled'] != false,
+        fullScreenIntentAllowed: map['full_screen_intent_allowed'] != false,
+        ignoringBatteryOptimizations:
+            map['ignoring_battery_optimizations'] != false,
+        incomingChannelReady: map['incoming_channel_ready'] != false,
+        manufacturer: '${map['manufacturer'] ?? ''}'.trim().toLowerCase(),
+      );
+}
+
 /// The native side owns SIP, media and call state. Flutter only consumes this
 /// interface so the PJSIP/WebRTC implementation can be replaced later without
 /// touching the UI.
@@ -436,5 +488,7 @@ abstract class PhoneCore {
     required bool ok,
     required String message,
   }) async {}
+  Future<BackgroundReadiness?> getBackgroundReadiness() async => null;
+  Future<void> openBackgroundSetting(String target) async {}
   Future<void> dispose();
 }

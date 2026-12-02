@@ -234,6 +234,13 @@ class _NumbersPageState extends State<NumbersPage> {
                     ),
                   ),
                 ],
+                if (ctrl.backgroundReadiness?.supported == true) ...[
+                  const SizedBox(height: 10),
+                  _BackgroundReadinessCard(
+                    readiness: ctrl.backgroundReadiness!,
+                    onOpenSetting: ctrl.openBackgroundSetting,
+                  ),
+                ],
                 const SizedBox(height: 18),
                 Row(
                   children: [
@@ -493,6 +500,123 @@ class _AccountTile extends StatelessWidget {
             PopupMenuItem(
               value: 'remove',
               child: Text('移除号码', style: TextStyle(color: colors.error)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _BackgroundReadinessCard extends StatelessWidget {
+  const _BackgroundReadinessCard({
+    required this.readiness,
+    required this.onOpenSetting,
+  });
+
+  final BackgroundReadiness readiness;
+  final Future<void> Function(String target) onOpenSetting;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    if (readiness.allReady && !readiness.needsOemPermissionHint) {
+      return Card(
+        color: colors.secondaryContainer.withValues(alpha: 0.35),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Row(
+            children: [
+              Icon(Icons.verified_user_outlined, size: 18, color: colors.primary),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  '后台保活与锁屏全屏来电提醒已就绪',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final actions = <({String target, String label})>[
+      if (!readiness.notificationsEnabled)
+        (target: 'notifications', label: '开启通知权限'),
+      if (!readiness.fullScreenIntentAllowed)
+        (target: 'full_screen_intent', label: '开启锁屏全屏来电'),
+      if (!readiness.ignoringBatteryOptimizations)
+        (target: 'battery', label: '关闭电池优化防掉线'),
+      if (!readiness.incomingChannelReady)
+        (target: 'incoming_channel', label: '恢复来电铃声渠道'),
+      if (readiness.needsOemPermissionHint)
+        (target: 'app_details', label: '应用权限（锁屏显示/后台弹出）'),
+    ];
+
+    final allSystemGranted = readiness.allReady;
+    final title = allSystemGranted
+        ? '锁屏与后台显示建议'
+        : '后台与锁屏来电提醒待完善';
+    final subtitle = allSystemGranted
+        ? '基础权限已开启；国产系统请在应用权限中确认开启「锁屏显示」「后台弹出界面」与「自启动」。'
+        : '缺少以下系统授权可能导致退后台或锁屏时来电不响铃、不亮屏：';
+
+    return Card(
+      color: allSystemGranted
+          ? colors.secondaryContainer.withValues(alpha: 0.32)
+          : colors.errorContainer.withValues(alpha: 0.35),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: (allSystemGranted ? colors.primary : colors.error)
+              .withValues(alpha: 0.32),
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  allSystemGranted
+                      ? Icons.notifications_active_outlined
+                      : Icons.warning_amber_rounded,
+                  size: 18,
+                  color: allSystemGranted ? colors.primary : colors.error,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    title,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              subtitle,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                for (final item in actions)
+                  ActionChip(
+                    label: Text(item.label),
+                    onPressed: () => onOpenSetting(item.target),
+                  ),
+              ],
             ),
           ],
         ),

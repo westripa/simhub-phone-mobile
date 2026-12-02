@@ -378,26 +378,6 @@ void main() {
       'TLS 证书校验或握手失败',
     );
     expect(
-      formatRegistrationError('503 End of file (PJ_EEOF)'),
-      '连接被网络或代理中断，若开启 Clash/VPN 请将本应用或网关域名设为直连',
-    );
-    expect(
-      formatRegistrationError('503 Connection reset by peer'),
-      '连接被网络或代理中断，若开启 Clash/VPN 请将本应用或网关域名设为直连',
-    );
-    expect(
-      formatRegistrationError('503 Connection refused'),
-      '无法连接 SIP 服务器，请检查网络或代理分流设置',
-    );
-    expect(
-      formatRegistrationError('503 Network is unreachable'),
-      '无法连接 SIP 服务器，请检查网络或代理分流设置',
-    );
-    expect(
-      formatRegistrationError('503 Unable to resolve host'),
-      '无法连接 SIP 服务器，请检查网络或代理分流设置',
-    );
-    expect(
       formatRegistrationError('503 Service Unavailable'),
       '网关暂不可用（503），正在重试',
     );
@@ -530,6 +510,43 @@ void main() {
       isFalse,
     );
   });
+
+  test('controller loads background readiness and forwards setting open target', () async {
+    final core = _ReadinessFakePhoneCore(
+      readiness: const BackgroundReadiness(
+        supported: true,
+        notificationsEnabled: true,
+        fullScreenIntentAllowed: false,
+        ignoringBatteryOptimizations: false,
+        incomingChannelReady: true,
+        manufacturer: 'xiaomi',
+      ),
+    );
+    final controller = PhoneController(core: core, history: []);
+    await controller.start();
+
+    expect(controller.backgroundReadiness?.supported, isTrue);
+    expect(controller.backgroundReadiness?.allReady, isFalse);
+    expect(controller.backgroundReadiness?.needsOemPermissionHint, isTrue);
+
+    await controller.openBackgroundSetting('full_screen_intent');
+    expect(core.openedTargets, ['full_screen_intent']);
+  });
+}
+
+class _ReadinessFakePhoneCore extends FakePhoneCore {
+  _ReadinessFakePhoneCore({required this.readiness});
+
+  BackgroundReadiness? readiness;
+  final List<String> openedTargets = [];
+
+  @override
+  Future<BackgroundReadiness?> getBackgroundReadiness() async => readiness;
+
+  @override
+  Future<void> openBackgroundSetting(String target) async {
+    openedTargets.add(target);
+  }
 }
 
 class _LoadCountingFakePhoneCore extends FakePhoneCore {

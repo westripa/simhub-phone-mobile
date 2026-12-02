@@ -33,6 +33,13 @@ class _UpdateSheetContent extends StatelessWidget {
     return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
 
+  String _formatLastChecked(DateTime? checkedAt) {
+    if (checkedAt == null) return '自动检查周期：每 6 小时（切回前台或后台保活时触发）';
+    final hh = checkedAt.hour.toString().padLeft(2, '0');
+    final mm = checkedAt.minute.toString().padLeft(2, '0');
+    return '上次检查：$hh:$mm · 每 6 小时自动检查并推送通知';
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
@@ -112,6 +119,7 @@ class _UpdateSheetContent extends StatelessWidget {
                 ListTile(
                   leading: Icon(Icons.check_circle_outline, color: colors.primary),
                   title: Text('当前已是最新版本（v${updater.currentVersion}）'),
+                  subtitle: Text(_formatLastChecked(updater.lastCheckedAt)),
                   contentPadding: EdgeInsets.zero,
                 )
               else
@@ -126,6 +134,7 @@ class _UpdateSheetContent extends StatelessWidget {
                         ? '正在检查新版本…'
                         : '点击下方按钮检查 GitHub Releases 最新版本',
                   ),
+                  subtitle: Text(_formatLastChecked(updater.lastCheckedAt)),
                   contentPadding: EdgeInsets.zero,
                 ),
               if (updater.errorMessage != null) ...[

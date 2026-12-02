@@ -3,11 +3,13 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:phone/core/app_updater.dart';
 import 'package:phone/core/fake_phone_core.dart';
 import 'package:phone/core/phone_core.dart';
 import 'package:phone/main.dart';
 import 'package:phone/screens/active_call_page.dart';
 import 'package:phone/screens/dialer_page.dart';
+import 'package:phone/screens/home_shell.dart';
 import 'package:phone/screens/provisioning_sheet.dart';
 import 'package:phone/state/phone_controller.dart';
 
@@ -205,6 +207,106 @@ void main() {
     expect(core.reportedBatchStatuses, hasLength(1));
     expect(find.textContaining('已绑定 2 个号码'), findsOneWidget);
   });
+
+  testWidgets('numbers page displays background readiness warning and ready card', (
+    tester,
+  ) async {
+    _setPhoneViewport(tester);
+    final core = _WidgetReadinessFakeCore(
+      const BackgroundReadiness(
+        supported: true,
+        notificationsEnabled: false,
+        fullScreenIntentAllowed: false,
+        ignoringBatteryOptimizations: true,
+        incomingChannelReady: true,
+      ),
+    );
+    await tester.pumpWidget(MaterialApp(home: HomeShell(core: core)));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('号码'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('后台与锁屏来电提醒待完善'), findsOneWidget);
+    await tester.tap(find.text('开启锁屏全屏来电'));
+    await tester.pump();
+    expect(core.openedTargets, ['full_screen_intent']);
+
+    core.readiness = const BackgroundReadiness(
+      supported: true,
+      notificationsEnabled: true,
+      fullScreenIntentAllowed: true,
+      ignoringBatteryOptimizations: true,
+      incomingChannelReady: true,
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+
+    expect(find.text('后台保活与锁屏全屏来电提醒已就绪'), findsOneWidget);
+  });
+
+  testWidgets('HomeShell shows update banner, opens sheet, and re-checks when stale on resume', (
+    tester,
+  ) async {
+    _setPhoneViewport(tester);
+    var now = DateTime.utc(2026, 12, 2, 10, 0);
+    var checkCount = 0;
+    final updater = AppUpdaterController(
+      clock: () => now,
+      autoCheckEnabled: true,
+      autoCheckInterval: const Duration(hours: 6),
+      versionFetcher: () async => const AppVersionInfo(versionName: '0.2.1', versionCode: 201),
+      manifestFetcher: () async {
+        checkCount++;
+        return const UpdateRelease(
+          version: '0.2.2',
+          tag: 'v0.2.2',
+          downloadUrl: 'https://example.test/SimHub-Phone-v0.2.2-arm64-signed.apk',
+          apkName: 'SimHub-Phone-v0.2.2-arm64-signed.apk',
+          buildNumber: 202,
+          notes: '支持后台来电更新提醒',
+        );
+      },
+      pendingOpenConsumer: () async => false,
+    );
+    addTearDown(updater.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HomeShell(
+          core: FakePhoneCore(),
+          updater: updater,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+
+    expect(checkCount, 1);
+    expect(find.text('发现新版本 v0.2.2'), findsOneWidget);
+
+    await tester.tap(find.text('升级'));
+    await tester.pumpAndSettle();
+    expect(find.text('版本与在线更新'), findsOneWidget);
+    expect(find.text('支持后台来电更新提醒'), findsOneWidget);
+
+    Navigator.of(tester.element(find.text('版本与在线更新'))).pop();
+    await tester.pumpAndSettle();
+
+    // Advance past 6h interval and resume app -> triggers stale re-check
+    now = now.add(const Duration(hours: 7));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+
+    expect(checkCount, 2);
+
+    // Unmount HomeShell so periodic/initial timers are disposed cleanly
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
 }
 
 class _StreamingBatchFakeCore extends FakePhoneCore {
@@ -214,4 +316,19 @@ class _StreamingBatchFakeCore extends FakePhoneCore {
 
   @override
   Future<List<String>> scanQrCodes() => _completer.future;
+}
+
+class _WidgetReadinessFakeCore extends FakePhoneCore {
+  _WidgetReadinessFakeCore(this.readiness);
+
+  BackgroundReadiness readiness;
+  final List<String> openedTargets = [];
+
+  @override
+  Future<BackgroundReadiness?> getBackgroundReadiness() async => readiness;
+
+  @override
+  Future<void> openBackgroundSetting(String target) async {
+    openedTargets.add(target);
+  }
 }

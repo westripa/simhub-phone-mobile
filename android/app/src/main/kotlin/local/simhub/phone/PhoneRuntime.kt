@@ -1,6 +1,7 @@
 package local.simhub.phone
 
 import android.content.Context
+import java.lang.ref.WeakReference
 
 /**
  * Process-wide state shared by the Flutter bridge, the SIP core and the call
@@ -17,6 +18,11 @@ internal object PhoneRuntime {
     var lastCall: Map<String, Any?>? = null
     var telecomConnection: SimHubConnection? = null
     var telecomCallId: String? = null
+    var activeActivity: WeakReference<MainActivity>? = null
+    @Volatile
+    var pendingOpenUpdateSheet: Boolean = false
+
+    fun hasLiveCall(): Boolean = (lastCall?.get("call") as? Map<*, *>) != null
 
     fun onCoreEvent(event: Map<String, Any?>) {
         when (event["type"]) {
@@ -29,6 +35,7 @@ internal object PhoneRuntime {
                     if (ended != null) PhoneCallService.recordEndedCall(ended, event)
                 }
                 lastCall = event
+                activeActivity?.get()?.syncLockScreenMode()
             }
         }
         PhoneCallService.onCoreEvent(event)

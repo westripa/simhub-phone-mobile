@@ -99,6 +99,7 @@ class PhoneController extends ChangeNotifier {
   CoreRegistration registration = CoreRegistration.unregistered;
   AudioRoute audioRoute = AudioRoute.earpiece;
   CallBannerNotice? callNotice;
+  BackgroundReadiness? backgroundReadiness;
 
   CallEndInfo? _pendingEndInfo;
   bool _started = false;
@@ -204,7 +205,26 @@ class PhoneController extends ChangeNotifier {
       demoMode = false;
       await _core.register();
     }
+    await refreshBackgroundReadiness();
     notifyListeners();
+  }
+
+  Future<void> refreshBackgroundReadiness() async {
+    try {
+      final status = await _core.getBackgroundReadiness();
+      backgroundReadiness = status;
+      notifyListeners();
+    } catch (_) {
+      // Ignore on unsupported platforms or when native core is absent.
+    }
+  }
+
+  Future<void> openBackgroundSetting(String target) async {
+    try {
+      await _core.openBackgroundSetting(target);
+    } catch (_) {
+      // Ignore if setting screen is unavailable on this device.
+    }
   }
 
   Future<void> setDemoMode(bool enabled) async {

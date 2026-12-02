@@ -6,9 +6,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import local.simhub.phone.update.AppUpdateHelper
+import java.lang.ref.WeakReference
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -23,6 +26,14 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         PhoneRuntime.context = applicationContext
+        PhoneRuntime.activeActivity = WeakReference(this)
+        if (intent?.getBooleanExtra(AppUpdateHelper.EXTRA_OPEN_UPDATE_SHEET, false) == true) {
+            intent?.removeExtra(AppUpdateHelper.EXTRA_OPEN_UPDATE_SHEET)
+            PhoneRuntime.pendingOpenUpdateSheet = true
+        }
+        syncLockScreenMode(
+            forceForIncoming = intent?.getBooleanExtra(PhoneCallService.EXTRA_FROM_INCOMING_CALL, false) == true,
+        )
 
         val missing = mutableListOf<String>()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
@@ -46,9 +57,47 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(AppUpdateHelper.EXTRA_OPEN_UPDATE_SHEET, false)) {
+            intent.removeExtra(AppUpdateHelper.EXTRA_OPEN_UPDATE_SHEET)
+            PhoneRuntime.pendingOpenUpdateSheet = true
+            PhoneRuntime.bridge?.notifyOpenUpdateSheet()
+        }
+        syncLockScreenMode(
+            forceForIncoming = intent.getBooleanExtra(PhoneCallService.EXTRA_FROM_INCOMING_CALL, false),
+        )
+    }
+
     override fun onResume() {
         super.onResume()
+        PhoneRuntime.activeActivity = WeakReference(this)
+        syncLockScreenMode()
         PhoneRuntime.core?.ensureRegistered()
+    }
+
+    fun syncLockScreenMode(forceForIncoming: Boolean = false) {
+        runOnUiThread {
+            val enable = forceForIncoming || PhoneRuntime.hasLiveCall()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(enable)
+                setTurnScreenOn(enable)
+            } else {
+                @Suppress("DEPRECATION")
+                if (enable) {
+                    window.addFlags(
+                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+                    )
+                } else {
+                    window.clearFlags(
+                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+                    )
+                }
+            }
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -110,6 +159,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        if (PhoneRuntime.activeActivity?.get() === this) {
+            PhoneRuntime.activeActivity = null
+        }
         pendingScanResult?.success(if (pendingScanBatch) emptyList<String>() else null)
         pendingScanResult = null
         pendingScanBatch = false

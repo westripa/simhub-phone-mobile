@@ -4,9 +4,12 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.Person
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
@@ -17,9 +20,12 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
+import local.simhub.phone.update.AppUpdateHelper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -32,12 +38,15 @@ import java.time.Instant
 class PhoneCallService : Service() {
     companion object {
         private const val TAG = "PhoneCallService"
-        private const val CHANNEL_INCOMING = "incoming_calls"
+        const val CHANNEL_INCOMING = "incoming_calls_v2"
+        private const val LEGACY_CHANNEL_INCOMING = "incoming_calls"
         private const val CHANNEL_ACTIVE = "ongoing_calls"
         private const val CHANNEL_READY = "sip_ready"
         private const val NOTIFICATION_READY = 1000
         private const val NOTIFICATION_INCOMING = 1001
         private const val NOTIFICATION_ACTIVE = 1002
+        private const val KEEP_ALIVE_INTERVAL_MS = 45_000L
+        const val EXTRA_FROM_INCOMING_CALL = "from_incoming_call"
         private const val ACTION_START_CORE = "local.simhub.phone.START_CORE"
         private const val ACTION_READY = "local.simhub.phone.READY"
         private const val ACTION_INCOMING = "local.simhub.phone.INCOMING"
@@ -351,13 +360,48 @@ class PhoneCallService : Service() {
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var ringWakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var connectivityManager: ConnectivityManager? = null
+    private var lastNetworkHandle: Long? = null
+    private var screenReceiverRegistered = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val keepAliveRunnable = object : Runnable {
+        override fun run() {
+            if (hasEnabledAccounts()) {
+                PhoneRuntime.core?.ensureRegistered()
+            }
+            AppUpdateHelper.maybeCheckInBackground(this@PhoneCallService)
+            mainHandler.postDelayed(this, KEEP_ALIVE_INTERVAL_MS)
+        }
+    }
+
+    private val screenOnReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_ON && hasEnabledAccounts()) {
+                Log.i(TAG, "screen on, ensuring SIP registration")
+                PhoneRuntime.core?.ensureRegistered()
+            }
+        }
+    }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            Log.i(TAG, "network available, ensuring SIP registration")
-            PhoneRuntime.core?.ensureRegistered()
+            val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                network.networkHandle
+            } else {
+                0L
+            }
+            val switched = lastNetworkHandle != null && lastNetworkHandle != handle
+            lastNetworkHandle = handle
+            if (switched) {
+                Log.i(TAG, "network switched, refreshing SIP transport & registration")
+                PhoneRuntime.core?.onNetworkChanged()
+            } else {
+                Log.i(TAG, "network available, ensuring SIP registration")
+                PhoneRuntime.core?.ensureRegistered()
+            }
         }
     }
 
@@ -367,82 +411,135 @@ class PhoneCallService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        PhoneRuntime.context = applicationContext
         manager = getSystemService(NotificationManager::class.java)
         SimHubConnectionService.ensureRegistered(applicationContext)
         createChannels()
+        AppUpdateHelper.ensureChannel(this)
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         runCatching {
             connectivityManager?.registerDefaultNetworkCallback(networkCallback)
         }.onFailure { err ->
             Log.w(TAG, "registerDefaultNetworkCallback failed: ${err.message}")
         }
+        runCatching {
+            val filter = IntentFilter(Intent.ACTION_SCREEN_ON)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenOnReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(screenOnReceiver, filter)
+            }
+            screenReceiverRegistered = true
+        }.onFailure { err ->
+            Log.w(TAG, "registerReceiver ACTION_SCREEN_ON failed: ${err.message}")
+        }
+        mainHandler.postDelayed(keepAliveRunnable, KEEP_ALIVE_INTERVAL_MS)
+    }
+
+    private fun hasEnabledAccounts(): Boolean =
+        PhoneAccountStore.loadAll(applicationContext).any { it.enabled && it.hasCredential }
+
+    private fun ensureCoreBootstrapped() {
+        val existingCore = PhoneRuntime.core
+        if (existingCore == null) {
+            val stored = PhoneAccountStore.loadAll(applicationContext)
+            if (stored.any { it.enabled }) {
+                val core = PjsipCore(PhoneRuntime::onCoreEvent)
+                PhoneRuntime.core = core
+                core.syncAccounts(stored, registerNow = true)
+            } else {
+                val config = PhoneRuntime.pendingConfig
+                if (config != null) {
+                    val core = PjsipCore(PhoneRuntime::onCoreEvent)
+                    core.initialize(config)
+                    PhoneRuntime.core = core
+                    core.registerAll()
+                }
+            }
+        } else {
+            existingCore.ensureRegistered()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        PhoneRuntime.context = applicationContext
         when (intent?.action) {
-            ACTION_START_CORE -> {
+            null, ACTION_START_CORE -> {
+                val hasEnabled = hasEnabledAccounts()
+                if (intent == null && !hasEnabled) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 showCurrentNotification()
-                val existingCore = PhoneRuntime.core
-                if (existingCore == null) {
-                    val stored = PhoneAccountStore.loadAll(applicationContext)
-                    if (stored.any { it.enabled }) {
-                        val core = PjsipCore(PhoneRuntime::onCoreEvent)
-                        PhoneRuntime.core = core
-                        core.syncAccounts(stored, registerNow = true)
-                    } else {
-                        val config = PhoneRuntime.pendingConfig
-                        if (config != null) {
-                            val core = PjsipCore(PhoneRuntime::onCoreEvent)
-                            core.initialize(config)
-                            PhoneRuntime.core = core
-                            core.registerAll()
-                        }
-                    }
+                ensureCoreBootstrapped()
+                return if (hasEnabled || PhoneRuntime.pendingConfig != null) {
+                    START_STICKY
                 } else {
-                    existingCore.ensureRegistered()
+                    START_NOT_STICKY
                 }
             }
-            ACTION_READY -> showCurrentNotification()
+            ACTION_READY -> {
+                stopRingWakeLock()
+                showCurrentNotification()
+                return if (hasEnabledAccounts()) START_STICKY else START_NOT_STICKY
+            }
             ACTION_INCOMING -> {
-                val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_NOT_STICKY
+                val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_STICKY
                 val peer = intent.getStringExtra(EXTRA_PEER).orEmpty()
                 val ownNumber = intent.getStringExtra(EXTRA_OWN_NUMBER).orEmpty()
                 val transferSource = intent.getStringExtra(EXTRA_TRANSFER_SOURCE).orEmpty()
                 val transferReason = intent.getStringExtra(EXTRA_TRANSFER_REASON).orEmpty()
+                acquireRingWakeLock()
                 manager.cancel(NOTIFICATION_READY)
                 manager.cancel(NOTIFICATION_ACTIVE)
                 showForeground(
                     NOTIFICATION_INCOMING,
                     incomingNotification(callId, peer, ownNumber, transferSource, transferReason),
                 )
+                return START_STICKY
             }
             ACTION_ACTIVE -> {
-                val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_NOT_STICKY
+                val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_STICKY
                 val peer = intent.getStringExtra(EXTRA_PEER).orEmpty()
                 val ownNumber = intent.getStringExtra(EXTRA_OWN_NUMBER).orEmpty()
+                stopRingWakeLock()
                 startCallAudio()
                 manager.cancel(NOTIFICATION_READY)
                 manager.cancel(NOTIFICATION_INCOMING)
                 showForeground(NOTIFICATION_ACTIVE, activeNotification(callId, peer, ownNumber))
+                return START_STICKY
             }
             ACTION_ANSWER -> {
-                val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_NOT_STICKY
+                val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_STICKY
+                stopRingWakeLock()
                 PhoneRuntime.core?.answer(callId)
+                return START_STICKY
             }
             ACTION_HANGUP -> {
-                val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_NOT_STICKY
+                val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_STICKY
+                stopRingWakeLock()
                 PhoneRuntime.core?.hangup(callId)
+                return if (hasEnabledAccounts()) START_STICKY else START_NOT_STICKY
             }
-            else -> stopSelf()
+            else -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
-        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(keepAliveRunnable)
+        if (screenReceiverRegistered) {
+            runCatching { unregisterReceiver(screenOnReceiver) }
+            screenReceiverRegistered = false
+        }
         runCatching {
             connectivityManager?.unregisterNetworkCallback(networkCallback)
         }
         connectivityManager = null
+        stopRingWakeLock()
         stopCallAudio()
         PhoneRuntime.core?.dispose()
         PhoneRuntime.core = null
@@ -563,9 +660,37 @@ class PhoneCallService : Service() {
         audioManager = null
     }
 
+    private fun acquireRingWakeLock() {
+        if (ringWakeLock?.isHeld == true) return
+        val power = getSystemService(PowerManager::class.java) ?: return
+        @Suppress("DEPRECATION")
+        ringWakeLock = runCatching {
+            power.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                    PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                    PowerManager.ON_AFTER_RELEASE,
+                "SimHubPhone:incoming_ring",
+            ).apply {
+                setReferenceCounted(false)
+                acquire(35_000L)
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "acquireRingWakeLock failed: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun stopRingWakeLock() {
+        ringWakeLock?.let { wl ->
+            runCatching {
+                if (wl.isHeld) wl.release()
+            }
+        }
+        ringWakeLock = null
+    }
+
     private fun showForeground(id: Int, notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val needsMicrophone = id != NOTIFICATION_READY
+            val needsMicrophone = id == NOTIFICATION_ACTIVE
             val type = if (needsMicrophone) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -578,11 +703,13 @@ class PhoneCallService : Service() {
             } catch (error: Exception) {
                 Log.e(TAG, "phoneCall foreground type failed", error)
             }
-            try {
-                startForeground(id, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-                return
-            } catch (error: Exception) {
-                Log.e(TAG, "microphone foreground type failed", error)
+            if (needsMicrophone) {
+                try {
+                    startForeground(id, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+                    return
+                } catch (error: Exception) {
+                    Log.e(TAG, "fallback phoneCall foreground type failed", error)
+                }
             }
         }
         startForeground(id, notification)
@@ -590,6 +717,7 @@ class PhoneCallService : Service() {
 
     private fun createChannels() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_INCOMING) }
         val incoming = NotificationChannel(
             CHANNEL_INCOMING,
             "来电",
@@ -597,7 +725,9 @@ class PhoneCallService : Service() {
         ).apply {
             description = "SIP 来电"
             enableVibration(true)
+            vibrationPattern = longArrayOf(0, 800, 600, 800)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            runCatching { setBypassDnd(true) }
             setSound(
                 RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
                 AudioAttributes.Builder()
@@ -638,6 +768,21 @@ class PhoneCallService : Service() {
             this,
             0,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            pendingIntentFlags(),
+        )
+
+    private fun openIncomingIntent(callId: String): PendingIntent =
+        PendingIntent.getActivity(
+            this,
+            10,
+            Intent(this, MainActivity::class.java)
+                .addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP,
+                )
+                .putExtra(EXTRA_FROM_INCOMING_CALL, true)
+                .putExtra(EXTRA_CALL_ID, callId),
             pendingIntentFlags(),
         )
 
@@ -682,34 +827,54 @@ class PhoneCallService : Service() {
         if (ownNumber.isNotBlank()) textParts.add("打给本机号码：$ownNumber")
         if (isAi && transferReason.isNotBlank()) textParts.add("转接原因：$transferReason")
         val text = if (textParts.isNotEmpty()) textParts.joinToString(" · ") else "点击接听或拒接"
+        val incomingPending = openIncomingIntent(callId)
+        val answerPending = actionIntent(ACTION_ANSWER, 1, callId)
+        val declinePending = actionIntent(ACTION_HANGUP, 2, callId)
         val builder = builder(CHANNEL_INCOMING)
             .setSmallIcon(android.R.drawable.ic_menu_call)
             .setContentTitle(title)
             .setContentText(text)
-            .setContentIntent(openIntent())
-            .setFullScreenIntent(openIntent(), true)
+            .setContentIntent(incomingPending)
+            .setFullScreenIntent(incomingPending, true)
             .setCategory(Notification.CATEGORY_CALL)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setPriority(Notification.PRIORITY_MAX)
             .setOngoing(true)
             .setAutoCancel(false)
-        builder.addAction(
-            android.R.drawable.ic_menu_call,
-            "接听",
-            actionIntent(ACTION_ANSWER, 1, callId),
-        )
-        builder.addAction(
-            android.R.drawable.ic_menu_close_clear_cancel,
-            "拒接",
-            actionIntent(ACTION_HANGUP, 2, callId),
-        )
-        return builder.build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val callerPerson = Person.Builder()
+                .setName(caller)
+                .setImportant(true)
+                .build()
+            builder.setStyle(
+                Notification.CallStyle.forIncomingCall(
+                    callerPerson,
+                    declinePending,
+                    answerPending,
+                ),
+            )
+        } else {
+            builder.addAction(
+                android.R.drawable.ic_menu_call,
+                "接听",
+                answerPending,
+            )
+            builder.addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "拒接",
+                declinePending,
+            )
+        }
+        val notification = builder.build()
+        notification.flags = notification.flags or Notification.FLAG_INSISTENT
+        return notification
     }
 
     private fun activeNotification(callId: String, peer: String, ownNumber: String): Notification {
         val caller = peer.ifBlank { "未知号码" }
         val title = "通话中 · $caller"
         val text = if (ownNumber.isNotBlank()) "本机号码：$ownNumber" else caller
+        val hangupPending = actionIntent(ACTION_HANGUP, 1, callId)
         val builder = builder(CHANNEL_ACTIVE)
             .setSmallIcon(android.R.drawable.ic_menu_call)
             .setContentTitle(title)
@@ -720,11 +885,20 @@ class PhoneCallService : Service() {
             .setPriority(Notification.PRIORITY_LOW)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-        builder.addAction(
-            android.R.drawable.ic_menu_close_clear_cancel,
-            "挂断",
-            actionIntent(ACTION_HANGUP, 1, callId),
-        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val callerPerson = Person.Builder()
+                .setName(caller)
+                .setImportant(true)
+                .build()
+            builder.setUsesChronometer(true)
+            builder.setStyle(Notification.CallStyle.forOngoingCall(callerPerson, hangupPending))
+        } else {
+            builder.addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "挂断",
+                hangupPending,
+            )
+        }
         return builder.build()
     }
 }

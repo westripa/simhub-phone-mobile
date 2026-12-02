@@ -30,16 +30,20 @@ class HomeShell extends StatefulWidget {
   State<HomeShell> createState() => _HomeShellState();
 }
 
-class _HomeShellState extends State<HomeShell> {
+class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   late final PhoneController controller;
   late final AppUpdaterController updater;
   bool _ownsUpdater = false;
   bool _updateBannerDismissed = false;
+  bool _updateSheetOpen = false;
+  Timer? _initialUpdateTimer;
+  Timer? _periodicUpdateTimer;
   int tab = 0;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final useNative = shouldUseNativeCore();
     final resolvedCore = widget.core ?? (useNative ? NativePhoneCore() : null);
     controller = PhoneController(
@@ -56,19 +60,51 @@ class _HomeShellState extends State<HomeShell> {
       updater = useNative ? AppUpdaterController() : AppUpdaterController.disabled();
     }
     updater.addListener(_refresh);
-    if (useNative) {
+    updater.onOpenSheetRequested = _handleOpenUpdateSheet;
+    if (updater.supported) {
+      if (_ownsUpdater) {
+        updater.attachNativeCallbacks();
+      }
       unawaited(updater.initVersion());
-      unawaited(
-        Future<void>.delayed(const Duration(seconds: 3), () async {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(updater.consumePendingUpdateOpen());
+        }
+      });
+      if (updater.autoCheckEnabled) {
+        _initialUpdateTimer = Timer(const Duration(seconds: 3), () {
           if (!mounted || controller.call != null) return;
-          await updater.checkForUpdates(silent: true);
-        }),
-      );
+          unawaited(updater.checkForUpdates(silent: true));
+        });
+        _periodicUpdateTimer = Timer.periodic(updater.autoCheckInterval, (_) {
+          if (!mounted || controller.call != null) return;
+          unawaited(updater.checkIfStale(silent: true));
+        });
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(controller.refreshBackgroundReadiness());
+      if (updater.supported) {
+        unawaited(updater.consumePendingUpdateOpen());
+        if (updater.autoCheckEnabled && controller.call == null) {
+          unawaited(updater.checkIfStale(silent: true));
+        }
+      }
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _initialUpdateTimer?.cancel();
+    _periodicUpdateTimer?.cancel();
+    if (updater.onOpenSheetRequested == _handleOpenUpdateSheet) {
+      updater.onOpenSheetRequested = null;
+    }
     updater.removeListener(_refresh);
     if (_ownsUpdater) updater.dispose();
     controller
@@ -79,6 +115,25 @@ class _HomeShellState extends State<HomeShell> {
 
   void _refresh() {
     if (mounted) setState(() {});
+  }
+
+  void _handleOpenUpdateSheet() {
+    if (!mounted || _updateSheetOpen || controller.call != null) return;
+    _updateSheetOpen = true;
+    unawaited(() async {
+      try {
+        if (updater.availableRelease == null) {
+          unawaited(updater.checkForUpdates(silent: false));
+        }
+        await showUpdateSheet(
+          context,
+          updater: updater,
+          isInCall: () => controller.call != null,
+        );
+      } finally {
+        _updateSheetOpen = false;
+      }
+    }());
   }
 
   void _selectNumber(String number) {
@@ -120,11 +175,7 @@ class _HomeShellState extends State<HomeShell> {
                         case 'sim_ai':
                           controller.simulateIncoming(aiTransfer: true);
                         case 'check_update':
-                          await showUpdateSheet(
-                            context,
-                            updater: updater,
-                            isInCall: () => controller.call != null,
-                          );
+                          _handleOpenUpdateSheet();
                       }
                     },
                     itemBuilder: (context) => [
@@ -188,11 +239,7 @@ class _HomeShellState extends State<HomeShell> {
                         ),
                       ),
                       TextButton(
-                        onPressed: () => showUpdateSheet(
-                          context,
-                          updater: updater,
-                          isInCall: () => controller.call != null,
-                        ),
+                        onPressed: _handleOpenUpdateSheet,
                         child: const Text('升级'),
                       ),
                       IconButton(

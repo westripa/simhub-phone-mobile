@@ -201,6 +201,17 @@ class NativePhoneCore implements PhoneCore {
     });
   }
 
+  @override
+  Future<BackgroundReadiness?> getBackgroundReadiness() async {
+    final raw = await _invoke<Map<Object?, Object?>>('getBackgroundReadiness');
+    if (raw == null) return null;
+    return BackgroundReadiness.fromMap(raw);
+  }
+
+  @override
+  Future<void> openBackgroundSetting(String target) =>
+      _invoke<void>('openBackgroundSetting', {'target': target});
+
   Future<T?> _invoke<T>(String method, [Map<String, Object?>? arguments]) async {
     try {
       return await _method.invokeMethod<T>(method, arguments);

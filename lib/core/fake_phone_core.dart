@@ -368,6 +368,12 @@ class FakePhoneCore implements PhoneCore {
   @override
   Future<List<String>> scanQrCodes() async => List.unmodifiable(queuedBatchQrCodes);
 
+  @override
+  Future<BackgroundReadiness?> getBackgroundReadiness() async => null;
+
+  @override
+  Future<void> openBackgroundSetting(String target) async {}
+
   void simulateIncoming({
     String peer = '10086',
     String? ownNumber,

@@ -12,6 +12,7 @@ import org.pjsip.pjsua2.CallInfo
 import org.pjsip.pjsua2.CallOpParam
 import org.pjsip.pjsua2.Endpoint
 import org.pjsip.pjsua2.EpConfig
+import org.pjsip.pjsua2.IpChangeParam
 import org.pjsip.pjsua2.OnCallMediaStateParam
 import org.pjsip.pjsua2.OnCallStateParam
 import org.pjsip.pjsua2.OnCallTsxStateParam
@@ -303,6 +304,20 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         if (hasRetryableUnregisteredAccounts(snapshot)) {
             scheduleRetryIfNeeded()
         }
+    }
+
+    fun onNetworkChanged() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { onNetworkChanged() }
+            return
+        }
+        ensurePjThread("main")
+        val ep = endpoint
+        if (ep != null) {
+            runCatching { ep.handleIpChange(IpChangeParam()) }
+                .onFailure { Log.w("PjsipCore", "handleIpChange failed: ${it.message}") }
+        }
+        ensureRegistered()
     }
 
     private fun hasRetryableUnregisteredAccounts(list: List<StoredSipAccount> = storedOrder): Boolean =
@@ -1044,6 +1059,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         }
         accountConfig.mediaConfig.setSrtpUse(srtpUse)
         accountConfig.mediaConfig.setSrtpSecureSignaling(0)
+        accountConfig.natConfig.setUdpKaIntervalSec(25)
 
         val pjAcc = PjsipAccount(this, sipKey)
         return try {

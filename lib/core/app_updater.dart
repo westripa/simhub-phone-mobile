@@ -1,6 +1,6 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -58,12 +58,16 @@ class UpdateRelease {
   final String? sha256;
   final int? size;
 
+  String get releaseKey => '$version+${buildNumber ?? 0}';
+
   static UpdateRelease? fromManifestJson(Map<String, dynamic> map) {
     final version = (map['version']?.toString() ?? '').trim();
     final url = (map['apk_url']?.toString() ?? '').trim();
     if (version.isEmpty || url.isEmpty) return null;
     final tag = (map['tag']?.toString() ?? 'v$version').trim();
-    final apkName = (map['apk_name']?.toString() ?? Uri.parse(url).pathSegments.lastOrNull ?? 'update.apk').trim();
+    final apkName =
+        (map['apk_name']?.toString() ?? Uri.parse(url).pathSegments.lastOrNull ?? 'update.apk')
+            .trim();
     final rawBuild = map['build_number'];
     final buildNumber = rawBuild is int ? rawBuild : int.tryParse('${rawBuild ?? ''}');
     final rawSize = map['size'];
@@ -85,9 +89,7 @@ class UpdateRelease {
   static UpdateRelease? fromGitHubReleaseJson(Map<String, dynamic> map) {
     final tag = (map['tag_name']?.toString() ?? '').trim();
     if (tag.isEmpty) return null;
-    final version = tag.startsWith('v') || tag.startsWith('V')
-        ? tag.substring(1)
-        : tag;
+    final version = tag.startsWith('v') || tag.startsWith('V') ? tag.substring(1) : tag;
     final assetsRaw = map['assets'];
     if (assetsRaw is! List) return null;
     Map<String, dynamic>? chosen;
@@ -147,44 +149,75 @@ typedef ApkDownloader = Future<String> Function(
   void Function(int received, int? total) onProgress,
 );
 typedef ApkInstaller = Future<String> Function(String filePath, String? expectedSha256);
+typedef UpdateNotifier = Future<bool> Function(UpdateRelease release);
+typedef UpdateNotificationCanceller = Future<void> Function({bool clearNotified});
+typedef PendingUpdateOpenConsumer = Future<bool> Function();
+typedef UpdateCheckRecorder = Future<void> Function();
 
 class AppUpdaterController extends ChangeNotifier {
   AppUpdaterController({
     this.supported = true,
+    this.autoCheckEnabled = true,
+    this.autoCheckInterval = const Duration(hours: 6),
     this.releasesPageUrl = defaultMobileReleasesPageUrl,
     MethodChannel? methodChannel,
     this._versionFetcher,
     this._manifestFetcher,
     this._apkDownloader,
     this._apkInstaller,
+    this._clock,
+    this._updateNotifier,
+    this._notificationCanceller,
+    this._pendingOpenConsumer,
+    this._checkRecorder,
+    this.onOpenSheetRequested,
   }) : _method = methodChannel ?? const MethodChannel('simhub.phone/core');
 
   AppUpdaterController.disabled()
       : supported = false,
+        autoCheckEnabled = false,
+        autoCheckInterval = const Duration(hours: 6),
         releasesPageUrl = defaultMobileReleasesPageUrl,
         _method = null,
         _versionFetcher = null,
         _manifestFetcher = null,
         _apkDownloader = null,
-        _apkInstaller = null;
+        _apkInstaller = null,
+        _clock = null,
+        _updateNotifier = null,
+        _notificationCanceller = null,
+        _pendingOpenConsumer = null,
+        _checkRecorder = null,
+        onOpenSheetRequested = null;
 
   final bool supported;
+  final bool autoCheckEnabled;
+  final Duration autoCheckInterval;
   final String releasesPageUrl;
   final MethodChannel? _method;
   final AppVersionFetcher? _versionFetcher;
   final ManifestFetcher? _manifestFetcher;
   final ApkDownloader? _apkDownloader;
   final ApkInstaller? _apkInstaller;
+  final DateTime Function()? _clock;
+  final UpdateNotifier? _updateNotifier;
+  final UpdateNotificationCanceller? _notificationCanceller;
+  final PendingUpdateOpenConsumer? _pendingOpenConsumer;
+  final UpdateCheckRecorder? _checkRecorder;
+  VoidCallback? onOpenSheetRequested;
 
   AppUpdateStatus status = AppUpdateStatus.idle;
-  String currentVersion = '0.2.0';
-  int currentBuildNumber = 200;
+  String currentVersion = '0.2.1';
+  int currentBuildNumber = 201;
   UpdateRelease? availableRelease;
   int downloadedBytes = 0;
   int? totalBytes;
   String? downloadedFilePath;
   String? errorMessage;
   bool deferredForCall = false;
+  DateTime? lastCheckedAt;
+  String? _lastNotifiedReleaseKey;
+  bool _attachedNativeCallbacks = false;
 
   bool get hasUpdate => availableRelease != null;
 
@@ -194,6 +227,27 @@ class AppUpdaterController extends ChangeNotifier {
     return (downloadedBytes / total).clamp(0.0, 1.0);
   }
 
+  DateTime _now() => (_clock ?? DateTime.now)();
+
+  void attachNativeCallbacks() {
+    if (!supported || _method == null || _attachedNativeCallbacks) return;
+    _attachedNativeCallbacks = true;
+    _method.setMethodCallHandler((call) async {
+      if (call.method == 'openUpdateSheet') {
+        onOpenSheetRequested?.call();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    if (_attachedNativeCallbacks) {
+      _attachedNativeCallbacks = false;
+      _method?.setMethodCallHandler(null);
+    }
+    super.dispose();
+  }
+
   Future<AppVersionInfo> _loadCurrentVersion() async {
     if (_versionFetcher != null) {
       return _versionFetcher();
@@ -201,11 +255,12 @@ class AppUpdaterController extends ChangeNotifier {
     final raw = await _method?.invokeMethod<Map<Object?, Object?>>('getAppVersion');
     final versionName = (raw?['version_name']?.toString() ?? currentVersion).trim();
     final rawCode = raw?['version_code'];
-    final versionCode = rawCode is int ? rawCode : int.tryParse('${rawCode ?? ''}') ?? currentBuildNumber;
+    final versionCode =
+        rawCode is int ? rawCode : int.tryParse('${rawCode ?? ''}') ?? currentBuildNumber;
     final rawAbis = raw?['abis'];
     final abis = rawAbis is List ? [for (final a in rawAbis) '$a'] : const <String>[];
     return AppVersionInfo(
-      versionName: versionName.isEmpty ? '0.2.0' : versionName,
+      versionName: versionName.isEmpty ? '0.2.1' : versionName,
       versionCode: versionCode,
       abis: abis,
     );
@@ -275,7 +330,7 @@ class AppUpdaterController extends ChangeNotifier {
       }
       await tmp.rename(target.path);
       return target.path;
-    } catch (err) {
+    } catch (_) {
       if (await tmp.exists()) {
         await tmp.delete().catchError((_) => tmp);
       }
@@ -296,6 +351,46 @@ class AppUpdaterController extends ChangeNotifier {
     return result ?? 'launched';
   }
 
+  Future<void> _recordCheckCompleted() async {
+    if (_checkRecorder != null) {
+      await _checkRecorder();
+      return;
+    }
+    if (_method == null) return;
+    await _method.invokeMethod<void>('recordUpdateCheck');
+  }
+
+  Future<void> _notifyRelease(UpdateRelease release) async {
+    final key = release.releaseKey;
+    if (_lastNotifiedReleaseKey == key) return;
+    _lastNotifiedReleaseKey = key;
+    if (_updateNotifier != null) {
+      await _updateNotifier(release);
+      return;
+    }
+    if (_method == null) return;
+    await _method.invokeMethod<bool>('showUpdateNotification', {
+      'version': release.version,
+      'tag': release.tag,
+      if (release.buildNumber != null) 'build_number': release.buildNumber,
+      'notes': release.notes,
+    });
+  }
+
+  Future<void> _cancelUpdateNotification({bool clearNotified = false}) async {
+    if (clearNotified) {
+      _lastNotifiedReleaseKey = null;
+    }
+    if (_notificationCanceller != null) {
+      await _notificationCanceller(clearNotified: clearNotified);
+      return;
+    }
+    if (_method == null) return;
+    await _method.invokeMethod<void>('cancelUpdateNotification', {
+      'clear_notified': clearNotified,
+    });
+  }
+
   Future<void> initVersion() async {
     if (!supported) return;
     try {
@@ -304,6 +399,33 @@ class AppUpdaterController extends ChangeNotifier {
       currentBuildNumber = info.versionCode;
       notifyListeners();
     } catch (_) {}
+  }
+
+  Future<bool> consumePendingUpdateOpen() async {
+    if (!supported) return false;
+    var opened = false;
+    try {
+      if (_pendingOpenConsumer != null) {
+        opened = await _pendingOpenConsumer();
+      } else if (_method != null) {
+        opened = await _method.invokeMethod<bool>('consumePendingUpdateOpen') ?? false;
+      }
+    } catch (_) {
+      opened = false;
+    }
+    if (opened) {
+      onOpenSheetRequested?.call();
+    }
+    return opened;
+  }
+
+  Future<UpdateRelease?> checkIfStale({bool silent = true}) async {
+    if (!supported) return null;
+    final checkedAt = lastCheckedAt;
+    if (checkedAt != null && _now().difference(checkedAt) < autoCheckInterval) {
+      return availableRelease;
+    }
+    return checkForUpdates(silent: silent);
   }
 
   Future<UpdateRelease?> checkForUpdates({bool silent = false}) async {
@@ -324,9 +446,12 @@ class AppUpdaterController extends ChangeNotifier {
       currentBuildNumber = info.versionCode;
 
       final remote = await _fetchRemoteRelease();
+      lastCheckedAt = _now();
+      unawaited(_recordCheckCompleted().catchError((_) {}));
       if (remote == null) {
         availableRelease = null;
         status = silent ? AppUpdateStatus.idle : AppUpdateStatus.upToDate;
+        unawaited(_cancelUpdateNotification(clearNotified: true).catchError((_) {}));
         notifyListeners();
         return null;
       }
@@ -340,12 +465,14 @@ class AppUpdaterController extends ChangeNotifier {
         availableRelease = remote;
         status = AppUpdateStatus.available;
         errorMessage = null;
+        unawaited(_notifyRelease(remote).catchError((_) {}));
         notifyListeners();
         return remote;
       }
 
       availableRelease = null;
       status = silent ? AppUpdateStatus.idle : AppUpdateStatus.upToDate;
+      unawaited(_cancelUpdateNotification(clearNotified: true).catchError((_) {}));
       notifyListeners();
       return null;
     } catch (err) {
@@ -407,6 +534,7 @@ class AppUpdaterController extends ChangeNotifier {
         return false;
       }
 
+      unawaited(_cancelUpdateNotification(clearNotified: false).catchError((_) {}));
       status = AppUpdateStatus.available;
       notifyListeners();
       return true;

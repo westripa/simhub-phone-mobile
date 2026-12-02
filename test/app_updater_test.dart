@@ -15,7 +15,8 @@ void main() {
       'tag': 'v0.2.1',
       'build_number': 201,
       'apk_name': 'SimHub-Phone-v0.2.1-arm64-signed.apk',
-      'apk_url': 'https://github.com/westripa/simhub-phone-mobile/releases/download/v0.2.1/SimHub-Phone-v0.2.1-arm64-signed.apk',
+      'apk_url':
+          'https://github.com/westripa/simhub-phone-mobile/releases/download/v0.2.1/SimHub-Phone-v0.2.1-arm64-signed.apk',
       'sha256': 'ABCD1234',
       'size': 2048,
       'notes': 'Fix reconnect',
@@ -31,11 +32,13 @@ void main() {
       'assets': [
         {
           'name': 'SHA256SUMS.txt',
-          'browser_download_url': 'https://github.com/westripa/simhub-phone-mobile/releases/download/v0.3.0/SHA256SUMS.txt',
+          'browser_download_url':
+              'https://github.com/westripa/simhub-phone-mobile/releases/download/v0.3.0/SHA256SUMS.txt',
         },
         {
           'name': 'SimHub-Phone-v0.3.0-arm64-signed.apk',
-          'browser_download_url': 'https://github.com/westripa/simhub-phone-mobile/releases/download/v0.3.0/SimHub-Phone-v0.3.0-arm64-signed.apk',
+          'browser_download_url':
+              'https://github.com/westripa/simhub-phone-mobile/releases/download/v0.3.0/SimHub-Phone-v0.3.0-arm64-signed.apk',
           'size': 4096,
         },
       ],
@@ -92,5 +95,112 @@ void main() {
     expect(launched, isTrue);
     expect(updater.status, AppUpdateStatus.available);
     expect(installedCalls, 2);
+  });
+
+  test('checkIfStale skips network fetch within autoCheckInterval and re-checks after expiry', () async {
+    var now = DateTime.utc(2026, 12, 2, 10, 0);
+    var fetchCount = 0;
+    final updater = AppUpdaterController(
+      clock: () => now,
+      autoCheckInterval: const Duration(hours: 6),
+      versionFetcher: () async => const AppVersionInfo(versionName: '0.2.1', versionCode: 201),
+      manifestFetcher: () async {
+        fetchCount++;
+        return const UpdateRelease(
+          version: '0.2.2',
+          tag: 'v0.2.2',
+          downloadUrl: 'https://example.test/app.apk',
+          apkName: 'app.apk',
+          buildNumber: 202,
+        );
+      },
+    );
+
+    await updater.checkIfStale(silent: true);
+    expect(fetchCount, 1);
+    expect(updater.availableRelease?.version, '0.2.2');
+
+    // Within 6h window: skip redundant remote fetch
+    now = now.add(const Duration(hours: 2));
+    await updater.checkIfStale(silent: true);
+    expect(fetchCount, 1);
+
+    // Past 6h window: perform fresh check
+    now = now.add(const Duration(hours: 5));
+    await updater.checkIfStale(silent: true);
+    expect(fetchCount, 2);
+  });
+
+  test('system update notification is deduplicated per release and cleared when up-to-date', () async {
+    UpdateRelease? remote = const UpdateRelease(
+      version: '0.2.2',
+      tag: 'v0.2.2',
+      downloadUrl: 'https://example.test/app-0.2.2.apk',
+      apkName: 'app-0.2.2.apk',
+      buildNumber: 202,
+      notes: 'Fix background ring',
+    );
+    final notifiedVersions = <String>[];
+    final cancelledFlags = <bool>[];
+    var recordedChecks = 0;
+
+    final updater = AppUpdaterController(
+      versionFetcher: () async => const AppVersionInfo(versionName: '0.2.1', versionCode: 201),
+      manifestFetcher: () async => remote,
+      updateNotifier: (release) async {
+        notifiedVersions.add(release.releaseKey);
+        return true;
+      },
+      notificationCanceller: ({bool clearNotified = false}) async {
+        cancelledFlags.add(clearNotified);
+      },
+      checkRecorder: () async {
+        recordedChecks++;
+      },
+    );
+
+    await updater.checkForUpdates(silent: true);
+    await updater.checkForUpdates(silent: true);
+    expect(notifiedVersions, ['0.2.2+202']);
+    expect(recordedChecks, 2);
+
+    // Newer release notifies again
+    remote = const UpdateRelease(
+      version: '0.2.3',
+      tag: 'v0.2.3',
+      downloadUrl: 'https://example.test/app-0.2.3.apk',
+      apkName: 'app-0.2.3.apk',
+      buildNumber: 203,
+    );
+    await updater.checkForUpdates(silent: true);
+    expect(notifiedVersions, ['0.2.2+202', '0.2.3+203']);
+
+    // Already up-to-date cancels notification and clears memory
+    remote = const UpdateRelease(
+      version: '0.2.1',
+      tag: 'v0.2.1',
+      downloadUrl: 'https://example.test/app-0.2.1.apk',
+      apkName: 'app-0.2.1.apk',
+      buildNumber: 201,
+    );
+    await updater.checkForUpdates(silent: false);
+    expect(cancelledFlags, [true]);
+  });
+
+  test('consumePendingUpdateOpen triggers onOpenSheetRequested once', () async {
+    var pending = true;
+    var opened = 0;
+    final updater = AppUpdaterController(
+      pendingOpenConsumer: () async {
+        final v = pending;
+        pending = false;
+        return v;
+      },
+      onOpenSheetRequested: () => opened++,
+    );
+
+    expect(await updater.consumePendingUpdateOpen(), isTrue);
+    expect(await updater.consumePendingUpdateOpen(), isFalse);
+    expect(opened, 1);
   });
 }
