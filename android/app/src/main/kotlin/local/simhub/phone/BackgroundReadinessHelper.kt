@@ -97,6 +97,9 @@ internal object BackgroundReadinessHelper {
             "app_details" -> {
                 intents.add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri))
             }
+            "sound" -> {
+                intents.add(Intent(Settings.ACTION_SOUND_SETTINGS))
+            }
         }
         intents.add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri))
 

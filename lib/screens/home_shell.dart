@@ -8,11 +8,13 @@ import '../core/debug_sip_config.dart';
 import '../core/native_phone_core.dart';
 import '../core/phone_core.dart';
 import '../state/phone_controller.dart';
+import '../widgets/readiness_dialog.dart';
 import '../widgets/update_sheet.dart';
 import 'active_call_page.dart';
 import 'dialer_page.dart';
 import 'history_page.dart';
 import 'numbers_page.dart';
+import 'sound_settings_page.dart';
 
 class HomeShell extends StatefulWidget {
   const HomeShell({
@@ -36,6 +38,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   bool _ownsUpdater = false;
   bool _updateBannerDismissed = false;
   bool _updateSheetOpen = false;
+  bool _readinessPromptDismissed = false;
+  bool _readinessPromptOpen = false;
   Timer? _initialUpdateTimer;
   Timer? _periodicUpdateTimer;
   int tab = 0;
@@ -88,6 +92,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(controller.refreshBackgroundReadiness());
+      unawaited(controller.refreshSoundSettings());
       if (updater.supported) {
         unawaited(updater.consumePendingUpdateOpen());
         if (updater.autoCheckEnabled && controller.call == null) {
@@ -114,7 +119,40 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   }
 
   void _refresh() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+    _maybePromptBackgroundReadiness();
+  }
+
+  void _maybePromptBackgroundReadiness() {
+    if (!mounted ||
+        _readinessPromptDismissed ||
+        _readinessPromptOpen ||
+        _updateSheetOpen ||
+        controller.call != null ||
+        controller.demoMode ||
+        controller.accounts.isEmpty) {
+      return;
+    }
+    final readiness = controller.backgroundReadiness;
+    if (readiness == null || !readiness.supported || readiness.allReady) {
+      return;
+    }
+    _readinessPromptDismissed = true;
+    _readinessPromptOpen = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || controller.call != null) {
+        _readinessPromptOpen = false;
+        return;
+      }
+      unawaited(() async {
+        try {
+          await showBackgroundReadinessDialog(context, controller: controller);
+        } finally {
+          _readinessPromptOpen = false;
+        }
+      }());
+    });
   }
 
   void _handleOpenUpdateSheet() {
@@ -145,6 +183,17 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   void _openDialer() => setState(() => tab = 0);
 
+  void _openSoundSettings() {
+    if (!mounted || controller.call != null) return;
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => SoundSettingsPage(controller: controller),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final call = controller.call;
@@ -158,11 +207,18 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           : AppBar(
               title: Text(tab == 1 ? '通话记录' : '号码管理'),
               actions: [
+                IconButton(
+                  tooltip: '铃声与触感',
+                  icon: const Icon(Icons.tune_rounded),
+                  onPressed: _openSoundSettings,
+                ),
                 if (tab == 2)
                   PopupMenuButton<String>(
                     tooltip: '更多操作',
                     onSelected: (value) async {
                       switch (value) {
+                        case 'sound_settings':
+                          _openSoundSettings();
                         case 'toggle_demo':
                           if (controller.demoMode &&
                               controller.accounts.isEmpty) {
@@ -179,6 +235,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                       }
                     },
                     itemBuilder: (context) => [
+                      const PopupMenuItem(
+                        value: 'sound_settings',
+                        child: Text('铃声与触感设置'),
+                      ),
                       PopupMenuItem(
                         value: 'check_update',
                         child: Text(
@@ -260,6 +320,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 DialerPage(
                   controller: controller,
                   onOpenNumbers: _openNumbers,
+                  onOpenSoundSettings: _openSoundSettings,
                 ),
                 HistoryPage(
                   controller: controller,
@@ -275,32 +336,39 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           ),
         ],
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: tab,
-        onDestinationSelected: (value) => setState(() => tab = value),
-        destinations: [
-          const NavigationDestination(
-            icon: Icon(Icons.dialpad_outlined),
-            selectedIcon: Icon(Icons.dialpad),
-            label: '拨号',
+      bottomNavigationBar: DecoratedBox(
+        decoration: BoxDecoration(
+          border: Border(
+            top: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
           ),
-          const NavigationDestination(
-            icon: Icon(Icons.history_outlined),
-            selectedIcon: Icon(Icons.history),
-            label: '记录',
-          ),
-          NavigationDestination(
-            icon: Badge(
-              isLabelVisible: controller.needsBinding || updater.hasUpdate,
-              child: const Icon(Icons.layers_outlined),
+        ),
+        child: NavigationBar(
+          selectedIndex: tab,
+          onDestinationSelected: (value) => setState(() => tab = value),
+          destinations: [
+            const NavigationDestination(
+              icon: Icon(Icons.dialpad_outlined),
+              selectedIcon: Icon(Icons.dialpad),
+              label: '拨号',
             ),
-            selectedIcon: Badge(
-              isLabelVisible: controller.needsBinding || updater.hasUpdate,
-              child: const Icon(Icons.layers),
+            const NavigationDestination(
+              icon: Icon(Icons.history_outlined),
+              selectedIcon: Icon(Icons.history),
+              label: '记录',
             ),
-            label: '号码',
-          ),
-        ],
+            NavigationDestination(
+              icon: Badge(
+                isLabelVisible: controller.needsBinding || updater.hasUpdate,
+                child: const Icon(Icons.layers_outlined),
+              ),
+              selectedIcon: Badge(
+                isLabelVisible: controller.needsBinding || updater.hasUpdate,
+                child: const Icon(Icons.layers),
+              ),
+              label: '号码',
+            ),
+          ],
+        ),
       ),
     );
   }

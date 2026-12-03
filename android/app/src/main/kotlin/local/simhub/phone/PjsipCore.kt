@@ -83,8 +83,8 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
     private val callLock = Any()
     private var activeCall: PjsipCall? = null
     private var muted = false
-    private var speakerOn = false
-    private var pendingSpeakerApply = false
+    private var currentAudioRoute = "earpiece"
+    private var pendingUserAudioRoute: String? = null
 
     private var retryAttempt = 0
     private var retryScheduled = false
@@ -94,12 +94,22 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         ensureRegistered(fromTimer = true)
     }
 
-    fun isSpeakerOn(): Boolean = speakerOn
+    fun isSpeakerOn(): Boolean = currentAudioRoute == "speaker"
 
-    fun hasPendingUserSpeakerOverride(): Boolean = pendingSpeakerApply
+    fun currentAudioRoute(): String = currentAudioRoute
+
+    fun pendingUserAudioRoute(): String? = pendingUserAudioRoute
+
+    fun clearPendingUserAudioRoute() {
+        pendingUserAudioRoute = null
+    }
+
+    fun hasPendingUserSpeakerOverride(): Boolean = pendingUserAudioRoute == "speaker"
 
     fun clearPendingUserSpeakerOverride() {
-        pendingSpeakerApply = false
+        if (pendingUserAudioRoute == "speaker") {
+            pendingUserAudioRoute = null
+        }
     }
 
     fun initialize(values: Map<*, *>) {
@@ -611,10 +621,10 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
     }
 
     fun setAudioRoute(route: String) {
-        val nextSpeaker = route == "speaker"
-        pendingSpeakerApply = nextSpeaker
-        speakerOn = nextSpeaker
-        emit(mapOf("type" to "audioRoute", "route" to route))
+        val normalized = local.simhub.phone.audio.AudioRouteHelper.normalizeRoute(route)
+        pendingUserAudioRoute = normalized
+        currentAudioRoute = normalized
+        emit(mapOf("type" to "audioRoute", "route" to normalized))
         val snapshot = synchronized(callLock) {
             activeCall?.takeIf { !it.disconnected }?.let { callEvent(it) }
         }
@@ -622,13 +632,13 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
     }
 
     fun syncHardwareAudioRoute(route: String) {
-        val nextSpeaker = route == "speaker"
-        if (nextSpeaker) {
-            pendingSpeakerApply = false
+        val normalized = local.simhub.phone.audio.AudioRouteHelper.normalizeRoute(route)
+        if (pendingUserAudioRoute == normalized) {
+            pendingUserAudioRoute = null
         }
-        if (speakerOn != nextSpeaker) {
-            speakerOn = nextSpeaker
-            emit(mapOf("type" to "audioRoute", "route" to route))
+        if (currentAudioRoute != normalized) {
+            currentAudioRoute = normalized
+            emit(mapOf("type" to "audioRoute", "route" to normalized))
             val snapshot = synchronized(callLock) {
                 activeCall?.takeIf { !it.disconnected }?.let { callEvent(it) }
             }
@@ -636,17 +646,22 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         }
     }
 
+    fun emitAudioRoutes(routes: List<Map<String, Any?>>) {
+        emit(mapOf("type" to "audioRoutes", "routes" to routes))
+    }
+
     fun resetCallAudioState() {
         muted = false
-        speakerOn = false
-        pendingSpeakerApply = false
+        currentAudioRoute = "earpiece"
+        pendingUserAudioRoute = null
     }
 
     private fun syncInitialCallAudioState() {
         muted = false
-        pendingSpeakerApply = false
-        speakerOn = PhoneRuntime.context?.let { PhoneCallService.isHardwareSpeakerActive(it) } == true ||
-            PhoneRuntime.telecomConnection?.isSystemSpeakerActive() == true
+        pendingUserAudioRoute = null
+        currentAudioRoute = PhoneRuntime.telecomConnection?.currentSystemRoute()
+            ?: PhoneRuntime.context?.let { local.simhub.phone.audio.AudioRouteHelper.currentRoute(it) }
+            ?: "earpiece"
     }
 
     fun sendDtmf(digit: String) {
@@ -986,16 +1001,31 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         }.start()
 
         runCatching {
+            var hasOpus = false
             for (codec in ep.codecEnum2()) {
                 val id = codec.codecId
                 val prio: Short? = when {
-                    id.startsWith("opus/48000", ignoreCase = true) -> 255
+                    id.startsWith("opus/48000", ignoreCase = true) -> {
+                        hasOpus = true
+                        255
+                    }
                     id.startsWith("G722/16000", ignoreCase = true) -> 254
                     id.startsWith("PCMU/8000", ignoreCase = true) -> 240
                     id.startsWith("PCMA/8000", ignoreCase = true) -> 239
                     else -> null
                 }
                 if (prio != null) ep.codecSetPriority(id, prio)
+            }
+            if (hasOpus) {
+                val opusCfg = ep.codecOpusConfig
+                opusCfg.sample_rate = 16000
+                opusCfg.channel_cnt = 1
+                opusCfg.bit_rate = 24000
+                opusCfg.packet_loss = 10
+                opusCfg.complexity = 5
+                opusCfg.cbr = false
+                ep.codecOpusConfig = opusCfg
+                Log.i("PjsipCore", "Opus codec configured (16kHz mono 24kbps FEC packet_loss=10)")
             }
         }.onFailure { err ->
             Log.e("PjsipCore", "codec priority warning: ${err.message}")
@@ -1180,7 +1210,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
                 "started_at" to call.startedAt,
                 "answered_at" to call.answeredAt,
                 "muted" to muted,
-                "speaker_on" to speakerOn,
+                "speaker_on" to (currentAudioRoute == "speaker"),
                 "account_key" to call.accountKey,
                 "own_number" to call.ownNumber,
                 "held" to call.held,

@@ -8,6 +8,10 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import local.simhub.phone.audio.AudioRouteHelper
+import local.simhub.phone.audio.DialpadFeedbackHelper
+import local.simhub.phone.audio.IncomingRingController
+import local.simhub.phone.audio.SoundSettingsStore
 import local.simhub.phone.update.AppUpdateHelper
 
 /**
@@ -18,6 +22,8 @@ import local.simhub.phone.update.AppUpdateHelper
 class PhoneCoreBridge(
     engine: FlutterEngine,
     private val onScanQrRequested: ((Boolean, MethodChannel.Result) -> Unit)? = null,
+    private val onPickSystemRingtone: ((MethodChannel.Result) -> Unit)? = null,
+    private val onPickCustomRingtone: ((MethodChannel.Result) -> Unit)? = null,
 ) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
 
     private val methods =
@@ -123,10 +129,12 @@ class PhoneCoreBridge(
                     result.success(null)
                 }
                 "answer" -> {
+                    IncomingRingController.stopRinging(requireContext())
                     requireCore().answer(call.argument<String>("call_id").orEmpty())
                     result.success(null)
                 }
                 "hangup" -> {
+                    IncomingRingController.stopRinging(requireContext())
                     requireCore().hangup(call.argument<String>("call_id"))
                     result.success(null)
                 }
@@ -139,11 +147,16 @@ class PhoneCoreBridge(
                     result.success(null)
                 }
                 "setAudioRoute" -> {
-                    val route = call.argument<String>("route").orEmpty()
+                    val ctx = requireContext()
+                    val route = AudioRouteHelper.normalizeRoute(call.argument<String>("route"))
+                    val deviceId = call.argument<Number>("device_id")?.toInt()
                     requireCore().setAudioRoute(route)
-                    PhoneCallService.setSpeaker(requireContext(), route == "speaker")
-                    PhoneRuntime.telecomConnection?.setSpeaker(route == "speaker")
+                    AudioRouteHelper.applyRoute(ctx, route, deviceId)
+                    PhoneRuntime.telecomConnection?.setCallAudioRoute(route)
                     result.success(null)
+                }
+                "getAudioRoutes" -> {
+                    result.success(AudioRouteHelper.listAvailableRoutes(requireContext()))
                 }
                 "sendDtmf" -> {
                     requireCore().sendDtmf(call.argument<String>("digit").orEmpty())
@@ -231,6 +244,85 @@ class PhoneCoreBridge(
                     PhoneRuntime.pendingOpenUpdateSheet = false
                     result.success(pending)
                 }
+                "loadSoundSettings" -> {
+                    val ctx = requireContext()
+                    result.success(
+                        mapOf(
+                            "settings" to SoundSettingsStore.load(ctx).toMap(),
+                            "environment" to SoundSettingsStore.readEnvironment(ctx),
+                        ),
+                    )
+                }
+                "saveSoundSettings" -> {
+                    val args = call.arguments as? Map<*, *>
+                        ?: throw IllegalArgumentException("saveSoundSettings requires a map")
+                    val saved = SoundSettingsStore.save(requireContext(), args)
+                    result.success(saved.toMap())
+                }
+                "pickSystemRingtone" -> {
+                    val picker = onPickSystemRingtone
+                    if (picker != null) {
+                        picker(result)
+                    } else {
+                        result.success(null)
+                    }
+                }
+                "pickCustomRingtone" -> {
+                    val picker = onPickCustomRingtone
+                    if (picker != null) {
+                        picker(result)
+                    } else {
+                        result.success(null)
+                    }
+                }
+                "deleteCustomRingtone" -> {
+                    SoundSettingsStore.deleteCustomAudio(requireContext())
+                    result.success(null)
+                }
+                "startRingtonePreview" -> {
+                    val loop = call.argument<Boolean>("loop") == true
+                    val withVibration = call.argument<Boolean>("with_vibration") == true
+                    result.success(
+                        IncomingRingController.startPreview(
+                            requireContext(),
+                            loop = loop,
+                            withVibration = withVibration,
+                        ),
+                    )
+                }
+                "updateRingtonePreviewVolume" -> {
+                    val volume = call.argument<Number>("volume")?.toInt() ?: 100
+                    IncomingRingController.updatePreviewVolume(volume)
+                    result.success(null)
+                }
+                "stopRingtonePreview" -> {
+                    IncomingRingController.stopPreview(requireContext())
+                    result.success(null)
+                }
+                "silenceIncomingRing" -> {
+                    IncomingRingController.silenceCurrentRing(requireContext())
+                    result.success(null)
+                }
+                "dialKeyFeedback" -> {
+                    val digit = call.argument<String>("digit").orEmpty()
+                    DialpadFeedbackHelper.onDialKeyPress(requireContext(), digit)
+                    result.success(null)
+                }
+                "hapticFeedback" -> {
+                    val kind = call.argument<String>("kind").orEmpty()
+                    DialpadFeedbackHelper.performHaptic(requireContext(), kind)
+                    result.success(null)
+                }
+                "previewHapticStrength" -> {
+                    val strength = call.argument<String>("strength").orEmpty()
+                    DialpadFeedbackHelper.previewHapticStrength(requireContext(), strength)
+                    result.success(null)
+                }
+                "previewVibrationPattern" -> {
+                    val pattern = call.argument<String>("pattern").orEmpty()
+                    DialpadFeedbackHelper.previewVibrationPattern(requireContext(), pattern)
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         } catch (error: SipCapacityExceededException) {
@@ -274,6 +366,11 @@ class PhoneCoreBridge(
         PhoneRuntime.lastAccounts?.let { emitFromService(it) }
         PhoneRuntime.lastRegistration?.let { emitFromService(it) }
         PhoneRuntime.lastCall?.let { emitFromService(it) }
+        PhoneRuntime.lastAudioRoute?.let { emitFromService(it) }
+        PhoneRuntime.lastAudioRoutes?.let { emitFromService(it) }
+            ?: PhoneRuntime.context?.let { ctx ->
+                emitFromService(mapOf("type" to "audioRoutes", "routes" to AudioRouteHelper.listAvailableRoutes(ctx)))
+            }
     }
 
     private fun ensureCore(): PjsipCore {

@@ -12,6 +12,7 @@ Future<void> showLinePicker(
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
+    useSafeArea: true,
     builder: (context) {
       final colors = Theme.of(context).colorScheme;
       var query = '';
@@ -37,8 +38,14 @@ Future<void> showLinePicker(
           }
 
           return SafeArea(
+            top: false,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
+              padding: EdgeInsets.fromLTRB(
+                12,
+                4,
+                12,
+                16 + MediaQuery.viewInsetsOf(context).bottom,
+              ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,

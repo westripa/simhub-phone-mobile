@@ -1,4 +1,5 @@
 import '../models/phone_models.dart';
+import '../models/sound_settings.dart';
 
 /// Matches Android native libpjsua2.so compile-time PJSUA_MAX_ACC = 8.
 /// `device` multiplex mode shares 1 SIP transport across 512+ numbers.
@@ -6,7 +7,41 @@ const int maxLiveSipTransports = 8;
 
 enum CoreRegistration { unregistered, registering, registered, failed }
 
-enum AudioRoute { earpiece, speaker, bluetooth }
+enum AudioRoute { earpiece, speaker, wired, bluetooth }
+
+class AudioRouteDevice {
+  const AudioRouteDevice({
+    required this.route,
+    required this.label,
+    this.deviceId,
+  });
+
+  final AudioRoute route;
+  final String label;
+  final int? deviceId;
+
+  static String defaultLabel(AudioRoute route) => switch (route) {
+        AudioRoute.earpiece => '听筒',
+        AudioRoute.speaker => '扬声器',
+        AudioRoute.wired => '有线耳机',
+        AudioRoute.bluetooth => '蓝牙耳机',
+      };
+
+  static AudioRouteDevice fromMap(Map<Object?, Object?> map) {
+    final route = AudioRoute.values.firstWhere(
+      (value) => value.name == map['route'],
+      orElse: () => AudioRoute.earpiece,
+    );
+    final rawLabel = '${map['label'] ?? ''}'.trim();
+    final rawId = map['device_id'];
+    final deviceId = rawId is int ? rawId : int.tryParse('${rawId ?? ''}');
+    return AudioRouteDevice(
+      route: route,
+      label: rawLabel.isNotEmpty ? rawLabel : defaultLabel(route),
+      deviceId: deviceId,
+    );
+  }
+}
 
 class SipConfig {
   const SipConfig({
@@ -454,7 +489,11 @@ abstract class PhoneCore {
   Stream<CoreCall?> get calls;
   Stream<CallEndInfo> get callEnded;
   Stream<AudioRoute> get audioRoute;
+  Stream<List<AudioRouteDevice>> get availableAudioRoutes =>
+      const Stream.empty();
   Stream<String> get batchQrScans => const Stream.empty();
+  Stream<bool> get ringSilenced => const Stream.empty();
+  Stream<bool> get ringtonePreviewPlaying => const Stream.empty();
 
   Future<void> initialize(SipConfig config);
   Future<void> register();
@@ -479,7 +518,11 @@ abstract class PhoneCore {
   Future<void> hangup(String callId);
   Future<void> setMute(bool muted);
   Future<void> setHold(bool held);
-  Future<void> setAudioRoute(AudioRoute route);
+  Future<void> setAudioRoute(AudioRoute route, {int? deviceId});
+  Future<List<AudioRouteDevice>> getAvailableAudioRoutes() async => const [
+        AudioRouteDevice(route: AudioRoute.earpiece, label: '听筒'),
+        AudioRouteDevice(route: AudioRoute.speaker, label: '扬声器'),
+      ];
   Future<void> sendDtmf(String digit);
   Future<String?> scanQrCode();
   Future<List<String>> scanQrCodes();
@@ -490,5 +533,31 @@ abstract class PhoneCore {
   }) async {}
   Future<BackgroundReadiness?> getBackgroundReadiness() async => null;
   Future<void> openBackgroundSetting(String target) async {}
+
+  Future<({PhoneSoundSettings settings, SoundEnvironment environment})>
+      loadSoundSettings() async => (
+            settings: const PhoneSoundSettings(),
+            environment: const SoundEnvironment(),
+          );
+  Future<PhoneSoundSettings> saveSoundSettings(
+    PhoneSoundSettings settings,
+  ) async =>
+      settings;
+  Future<PickedSystemRingtone?> pickSystemRingtone() async => null;
+  Future<ImportedCustomRingtone?> pickCustomRingtone() async => null;
+  Future<void> deleteCustomRingtone() async {}
+  Future<RingtonePreviewResult> startRingtonePreview({
+    bool loop = false,
+    bool withVibration = false,
+  }) async =>
+      const RingtonePreviewResult(started: false, systemMuted: false);
+  Future<void> updateRingtonePreviewVolume(int volume) async {}
+  Future<void> stopRingtonePreview() async {}
+  Future<void> silenceIncomingRing() async {}
+  Future<void> triggerDialKeyFeedback(String digit) async {}
+  Future<void> triggerHaptic(String kind) async {}
+  Future<void> previewHapticStrength(HapticStrength strength) async {}
+  Future<void> previewVibrationPattern(VibrationPattern pattern) async {}
+
   Future<void> dispose();
 }

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
+import '../models/sound_settings.dart';
 import 'phone_core.dart';
 
 class PhoneCoreException implements Exception {
@@ -37,7 +38,11 @@ class NativePhoneCore implements PhoneCore {
   final _calls = StreamController<CoreCall?>.broadcast();
   final _callEnded = StreamController<CallEndInfo>.broadcast();
   final _audioRoute = StreamController<AudioRoute>.broadcast();
+  final _availableAudioRoutes =
+      StreamController<List<AudioRouteDevice>>.broadcast();
   final _batchQrScans = StreamController<String>.broadcast();
+  final _ringSilenced = StreamController<bool>.broadcast();
+  final _ringtonePreviewPlaying = StreamController<bool>.broadcast();
   StreamSubscription<dynamic>? _eventsSub;
 
   @override
@@ -56,7 +61,17 @@ class NativePhoneCore implements PhoneCore {
   Stream<AudioRoute> get audioRoute => _audioRoute.stream;
 
   @override
+  Stream<List<AudioRouteDevice>> get availableAudioRoutes =>
+      _availableAudioRoutes.stream;
+
+  @override
   Stream<String> get batchQrScans => _batchQrScans.stream;
+
+  @override
+  Stream<bool> get ringSilenced => _ringSilenced.stream;
+
+  @override
+  Stream<bool> get ringtonePreviewPlaying => _ringtonePreviewPlaying.stream;
 
   void _ensureListening() {
     _eventsSub ??= _events.receiveBroadcastStream().listen(
@@ -167,8 +182,33 @@ class NativePhoneCore implements PhoneCore {
   Future<void> setHold(bool held) => _invoke<void>('setHold', {'held': held});
 
   @override
-  Future<void> setAudioRoute(AudioRoute route) =>
-      _invoke<void>('setAudioRoute', {'route': route.name});
+  Future<void> setAudioRoute(AudioRoute route, {int? deviceId}) =>
+      _invoke<void>('setAudioRoute', {
+        'route': route.name,
+        'device_id': ?deviceId,
+      });
+
+  @override
+  Future<List<AudioRouteDevice>> getAvailableAudioRoutes() async {
+    _ensureListening();
+    final raw = await _invoke<List<Object?>>('getAudioRoutes');
+    final parsed = _parseAudioRoutes(raw);
+    _availableAudioRoutes.add(parsed);
+    return parsed;
+  }
+
+  List<AudioRouteDevice> _parseAudioRoutes(List<Object?>? raw) {
+    if (raw == null || raw.isEmpty) {
+      return const [
+        AudioRouteDevice(route: AudioRoute.earpiece, label: '听筒'),
+        AudioRouteDevice(route: AudioRoute.speaker, label: '扬声器'),
+      ];
+    }
+    return [
+      for (final item in raw)
+        if (item is Map) AudioRouteDevice.fromMap(item),
+    ];
+  }
 
   @override
   Future<void> sendDtmf(String digit) =>
@@ -211,6 +251,113 @@ class NativePhoneCore implements PhoneCore {
   @override
   Future<void> openBackgroundSetting(String target) =>
       _invoke<void>('openBackgroundSetting', {'target': target});
+
+  @override
+  Future<({PhoneSoundSettings settings, SoundEnvironment environment})>
+      loadSoundSettings() async {
+    _ensureListening();
+    final raw = await _invoke<Map<Object?, Object?>>('loadSoundSettings');
+    if (raw == null) {
+      return (
+        settings: const PhoneSoundSettings(),
+        environment: const SoundEnvironment(),
+      );
+    }
+    final rawSettings = raw['settings'];
+    final rawEnv = raw['environment'];
+    return (
+      settings: rawSettings is Map
+          ? PhoneSoundSettings.fromMap(rawSettings)
+          : const PhoneSoundSettings(),
+      environment: rawEnv is Map
+          ? SoundEnvironment.fromMap(rawEnv)
+          : const SoundEnvironment(),
+    );
+  }
+
+  @override
+  Future<PhoneSoundSettings> saveSoundSettings(
+    PhoneSoundSettings settings,
+  ) async {
+    final raw = await _invoke<Map<Object?, Object?>>(
+      'saveSoundSettings',
+      settings.toMap(),
+    );
+    if (raw == null) return settings;
+    return PhoneSoundSettings.fromMap(raw);
+  }
+
+  @override
+  Future<PickedSystemRingtone?> pickSystemRingtone() async {
+    final raw = await _invoke<Map<Object?, Object?>>('pickSystemRingtone');
+    if (raw == null) return null;
+    return PickedSystemRingtone.fromMap(raw);
+  }
+
+  @override
+  Future<ImportedCustomRingtone?> pickCustomRingtone() async {
+    final raw = await _invoke<Map<Object?, Object?>>('pickCustomRingtone');
+    if (raw == null) return null;
+    return ImportedCustomRingtone.fromMap(raw);
+  }
+
+  @override
+  Future<void> deleteCustomRingtone() => _invoke<void>('deleteCustomRingtone');
+
+  @override
+  Future<RingtonePreviewResult> startRingtonePreview({
+    bool loop = false,
+    bool withVibration = false,
+  }) async {
+    _ensureListening();
+    final raw = await _invoke<Map<Object?, Object?>>('startRingtonePreview', {
+      'loop': loop,
+      'with_vibration': withVibration,
+    });
+    if (raw == null) {
+      return const RingtonePreviewResult(started: false, systemMuted: false);
+    }
+    return RingtonePreviewResult.fromMap(raw);
+  }
+
+  @override
+  Future<void> updateRingtonePreviewVolume(int volume) =>
+      _invoke<void>('updateRingtonePreviewVolume', {'volume': volume});
+
+  @override
+  Future<void> stopRingtonePreview() => _invoke<void>('stopRingtonePreview');
+
+  @override
+  Future<void> silenceIncomingRing() => _invoke<void>('silenceIncomingRing');
+
+  @override
+  Future<void> triggerDialKeyFeedback(String digit) =>
+      _invokeQuiet('dialKeyFeedback', {'digit': digit});
+
+  @override
+  Future<void> triggerHaptic(String kind) =>
+      _invokeQuiet('hapticFeedback', {'kind': kind});
+
+  @override
+  Future<void> previewHapticStrength(HapticStrength strength) =>
+      _invokeQuiet('previewHapticStrength', {'strength': strength.wireName});
+
+  @override
+  Future<void> previewVibrationPattern(VibrationPattern pattern) =>
+      _invokeQuiet('previewVibrationPattern', {'pattern': pattern.wireName});
+
+  Future<void> _invokeQuiet(
+    String method, [
+    Map<String, Object?>? arguments,
+  ]) async {
+    try {
+      await _method.invokeMethod<void>(method, arguments);
+    } on MissingPluginException {
+      // Ignore on unsupported platforms / headless runs.
+    } on PlatformException {
+      // Feedback helpers must never disrupt call/dialer flow.
+    }
+  }
 
   Future<T?> _invoke<T>(String method, [Map<String, Object?>? arguments]) async {
     try {
@@ -270,9 +417,18 @@ class NativePhoneCore implements PhoneCore {
           orElse: () => AudioRoute.earpiece,
         );
         _audioRoute.add(route);
+      case 'audioRoutes':
+        final raw = event['routes'];
+        if (raw is List) {
+          _availableAudioRoutes.add(_parseAudioRoutes(raw));
+        }
       case 'qr_scan_item':
         final value = event['value']?.toString().trim() ?? '';
         if (value.isNotEmpty) _batchQrScans.add(value);
+      case 'ringSilenced':
+        _ringSilenced.add(event['silenced'] == true);
+      case 'ringtonePreview':
+        _ringtonePreviewPlaying.add(event['playing'] == true);
     }
   }
 
@@ -284,6 +440,9 @@ class NativePhoneCore implements PhoneCore {
     await _calls.close();
     await _callEnded.close();
     await _audioRoute.close();
+    await _availableAudioRoutes.close();
     await _batchQrScans.close();
+    await _ringSilenced.close();
+    await _ringtonePreviewPlaying.close();
   }
 }

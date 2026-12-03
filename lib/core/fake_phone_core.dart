@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import '../models/phone_models.dart';
+import '../models/sound_settings.dart';
 import 'native_phone_core.dart';
 import 'phone_core.dart';
 
@@ -44,14 +45,36 @@ class FakePhoneCore implements PhoneCore {
   final _calls = StreamController<CoreCall?>.broadcast(sync: true);
   final _callEnded = StreamController<CallEndInfo>.broadcast(sync: true);
   final _audioRoute = StreamController<AudioRoute>.broadcast(sync: true);
+  final _availableAudioRoutes =
+      StreamController<List<AudioRouteDevice>>.broadcast(sync: true);
   final _batchQrScans = StreamController<String>.broadcast(sync: true);
+  final _ringSilenced = StreamController<bool>.broadcast(sync: true);
+  final _ringtonePreviewPlaying = StreamController<bool>.broadcast(sync: true);
 
   final List<CoreAccountState> _accounts = [];
   String? _defaultAccountKey;
   CoreCall? _call;
   bool _disposed = false;
+  List<AudioRouteDevice> _availableRoutes = const [
+    AudioRouteDevice(route: AudioRoute.earpiece, label: '听筒'),
+    AudioRouteDevice(route: AudioRoute.speaker, label: '扬声器'),
+  ];
   List<String> queuedBatchQrCodes = const [];
   final List<({String raw, bool ok, String message})> reportedBatchStatuses = [];
+
+  PhoneSoundSettings soundSettings = const PhoneSoundSettings();
+  SoundEnvironment soundEnvironment = const SoundEnvironment(supported: true);
+  bool previewPlaying = false;
+  bool lastPreviewWithVibration = false;
+  bool ringSilencedState = false;
+  int? lastPreviewVolume;
+  final List<String> recordedDialKeys = [];
+  final List<String> recordedHaptics = [];
+  final List<HapticStrength> previewedStrengths = [];
+  final List<VibrationPattern> previewedPatterns = [];
+  PickedSystemRingtone? fakeSystemPickerResult;
+  ImportedCustomRingtone? fakeCustomPickerResult;
+  int deleteCustomRingtoneCalls = 0;
 
   @override
   Stream<CoreRegistration> get registration => _registration.stream;
@@ -67,6 +90,10 @@ class FakePhoneCore implements PhoneCore {
 
   @override
   Stream<AudioRoute> get audioRoute => _audioRoute.stream;
+
+  @override
+  Stream<List<AudioRouteDevice>> get availableAudioRoutes =>
+      _availableAudioRoutes.stream;
 
   @override
   Future<void> initialize(SipConfig config) async {
@@ -331,7 +358,18 @@ class FakePhoneCore implements PhoneCore {
   }
 
   @override
-  Future<void> setAudioRoute(AudioRoute route) async {
+  Future<List<AudioRouteDevice>> getAvailableAudioRoutes() async =>
+      List.unmodifiable(_availableRoutes);
+
+  void setAvailableAudioRoutes(List<AudioRouteDevice> routes) {
+    _availableRoutes = List.unmodifiable(routes);
+    if (!_disposed) {
+      _availableAudioRoutes.add(_availableRoutes);
+    }
+  }
+
+  @override
+  Future<void> setAudioRoute(AudioRoute route, {int? deviceId}) async {
     _audioRoute.add(route);
     final call = _call;
     if (call == null) return;
@@ -349,6 +387,12 @@ class FakePhoneCore implements PhoneCore {
 
   @override
   Stream<String> get batchQrScans => _batchQrScans.stream;
+
+  @override
+  Stream<bool> get ringSilenced => _ringSilenced.stream;
+
+  @override
+  Stream<bool> get ringtonePreviewPlaying => _ringtonePreviewPlaying.stream;
 
   void emitBatchQrScan(String raw) {
     if (!_disposed && raw.trim().isNotEmpty) {
@@ -373,6 +417,93 @@ class FakePhoneCore implements PhoneCore {
 
   @override
   Future<void> openBackgroundSetting(String target) async {}
+
+  @override
+  Future<({PhoneSoundSettings settings, SoundEnvironment environment})>
+      loadSoundSettings() async => (
+            settings: soundSettings,
+            environment: soundEnvironment,
+          );
+
+  @override
+  Future<PhoneSoundSettings> saveSoundSettings(
+    PhoneSoundSettings settings,
+  ) async {
+    soundSettings = settings;
+    return settings;
+  }
+
+  @override
+  Future<PickedSystemRingtone?> pickSystemRingtone() async =>
+      fakeSystemPickerResult;
+
+  @override
+  Future<ImportedCustomRingtone?> pickCustomRingtone() async =>
+      fakeCustomPickerResult;
+
+  @override
+  Future<void> deleteCustomRingtone() async {
+    deleteCustomRingtoneCalls += 1;
+  }
+
+  @override
+  Future<RingtonePreviewResult> startRingtonePreview({
+    bool loop = false,
+    bool withVibration = false,
+  }) async {
+    previewPlaying = true;
+    lastPreviewWithVibration = withVibration;
+    if (!_disposed) {
+      _ringtonePreviewPlaying.add(true);
+    }
+    return RingtonePreviewResult(
+      started: true,
+      systemMuted: soundEnvironment.isSystemMuted,
+    );
+  }
+
+  @override
+  Future<void> updateRingtonePreviewVolume(int volume) async {
+    lastPreviewVolume = volume;
+  }
+
+  @override
+  Future<void> stopRingtonePreview() async {
+    if (previewPlaying) {
+      previewPlaying = false;
+      if (!_disposed) {
+        _ringtonePreviewPlaying.add(false);
+      }
+    }
+  }
+
+  @override
+  Future<void> silenceIncomingRing() async {
+    ringSilencedState = true;
+    if (!_disposed) {
+      _ringSilenced.add(true);
+    }
+  }
+
+  @override
+  Future<void> triggerDialKeyFeedback(String digit) async {
+    recordedDialKeys.add(digit);
+  }
+
+  @override
+  Future<void> triggerHaptic(String kind) async {
+    recordedHaptics.add(kind);
+  }
+
+  @override
+  Future<void> previewHapticStrength(HapticStrength strength) async {
+    previewedStrengths.add(strength);
+  }
+
+  @override
+  Future<void> previewVibrationPattern(VibrationPattern pattern) async {
+    previewedPatterns.add(pattern);
+  }
 
   void simulateIncoming({
     String peer = '10086',
@@ -463,6 +594,9 @@ class FakePhoneCore implements PhoneCore {
     await _calls.close();
     await _callEnded.close();
     await _audioRoute.close();
+    await _availableAudioRoutes.close();
     await _batchQrScans.close();
+    await _ringSilenced.close();
+    await _ringtonePreviewPlaying.close();
   }
 }

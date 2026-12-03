@@ -26,10 +26,12 @@ class DialerPage extends StatelessWidget {
     super.key,
     required this.controller,
     this.onOpenNumbers,
+    this.onOpenSoundSettings,
   });
 
   final PhoneController controller;
   final VoidCallback? onOpenNumbers;
+  final VoidCallback? onOpenSoundSettings;
 
   @override
   Widget build(BuildContext context) {
@@ -62,6 +64,14 @@ class DialerPage extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
+              if (onOpenSoundSettings != null) ...[
+                IconButton(
+                  tooltip: '铃声与触感',
+                  onPressed: onOpenSoundSettings,
+                  icon: const Icon(Icons.tune_rounded),
+                ),
+                const SizedBox(width: 2),
+              ],
               FilledButton.tonalIcon(
                 onPressed: () => scanAndBindProvisioning(context, controller),
                 icon: const Icon(Icons.qr_code_scanner, size: 18),
@@ -152,6 +162,7 @@ class DialerPage extends StatelessWidget {
                   IconButton(
                     tooltip: '退格',
                     onPressed: controller.backspace,
+                    onLongPress: controller.clearNumber,
                     icon: const Icon(Icons.backspace_outlined),
                   ),
               ],
@@ -171,6 +182,8 @@ class DialerPage extends StatelessWidget {
                   digit: key.$1,
                   letters: key.$2,
                   onPressed: () => controller.appendDigit(key.$1),
+                  onLongPress:
+                      key.$1 == '0' ? () => controller.appendDigit('+') : null,
                 ),
             ],
           ),
@@ -374,11 +387,13 @@ class _DialKey extends StatelessWidget {
     required this.digit,
     required this.letters,
     required this.onPressed,
+    this.onLongPress,
   });
 
   final String digit;
   final String letters;
   final VoidCallback onPressed;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -386,6 +401,7 @@ class _DialKey extends StatelessWidget {
     return OutlinedButton(
       key: ValueKey('dial-key-$digit'),
       onPressed: onPressed,
+      onLongPress: onLongPress,
       style: OutlinedButton.styleFrom(
         padding: const EdgeInsets.symmetric(vertical: 6),
         backgroundColor: colors.surfaceContainer,

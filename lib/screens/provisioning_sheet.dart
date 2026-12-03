@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -611,11 +612,20 @@ class _ProvisioningSheetState extends State<_ProvisioningSheet> {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final bottomInset = math.max(
+      MediaQuery.viewInsetsOf(context).bottom,
+      math.max(
+        MediaQuery.paddingOf(context).bottom,
+        MediaQuery.viewPaddingOf(context).bottom,
+      ),
+    );
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(16, 4, 16, 16 + bottomInset),
-      child: SingleChildScrollView(
+    return SafeArea(
+      top: false,
+      bottom: false,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(16, 4, 16, 16 + bottomInset),
+        child: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -856,6 +866,7 @@ class _ProvisioningSheetState extends State<_ProvisioningSheet> {
               label: Text(_tab == 0 ? '解析并绑定' : '保存并连接'),
             ),
           ],
+        ),
         ),
       ),
     );

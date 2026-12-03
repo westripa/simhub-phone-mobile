@@ -1,6 +1,8 @@
 package local.simhub.phone
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import java.lang.ref.WeakReference
 
 /**
@@ -16,6 +18,8 @@ internal object PhoneRuntime {
     var lastRegistration: Map<String, Any?>? = null
     var lastAccounts: Map<String, Any?>? = null
     var lastCall: Map<String, Any?>? = null
+    var lastAudioRoute: Map<String, Any?>? = null
+    var lastAudioRoutes: Map<String, Any?>? = null
     var telecomConnection: SimHubConnection? = null
     var telecomCallId: String? = null
     var activeActivity: WeakReference<MainActivity>? = null
@@ -28,6 +32,8 @@ internal object PhoneRuntime {
         when (event["type"]) {
             "registration" -> lastRegistration = event
             "accounts" -> lastAccounts = event
+            "audioRoute" -> lastAudioRoute = event
+            "audioRoutes" -> lastAudioRoutes = event
             "call" -> {
                 val call = event["call"] as? Map<*, *>
                 if (call == null) {
@@ -44,5 +50,15 @@ internal object PhoneRuntime {
 
     fun onQrScannedItem(value: String) {
         bridge?.emitFromService(mapOf("type" to "qr_scan_item", "value" to value))
+    }
+
+    fun emitAuxEvent(event: Map<String, Any?>) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            bridge?.emitFromService(event)
+        } else {
+            Handler(Looper.getMainLooper()).post {
+                bridge?.emitFromService(event)
+            }
+        }
     }
 }

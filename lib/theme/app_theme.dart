@@ -52,6 +52,7 @@ ThemeData buildAppTheme(Brightness brightness) {
       ),
     ),
     navigationBarTheme: NavigationBarThemeData(
+      height: 68,
       backgroundColor: scheme.surfaceContainerLow,
       indicatorColor: scheme.primaryContainer,
       surfaceTintColor: Colors.transparent,

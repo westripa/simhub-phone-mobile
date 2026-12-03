@@ -307,6 +307,96 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
   });
+
+  testWidgets(
+    'HomeShell auto-prompts background readiness sheet for bound accounts and updates on resume',
+    (tester) async {
+      _setPhoneViewport(tester);
+      final core = _WidgetReadinessFakeCore(
+        const BackgroundReadiness(
+          supported: true,
+          notificationsEnabled: true,
+          fullScreenIntentAllowed: false,
+          ignoringBatteryOptimizations: false,
+          incomingChannelReady: true,
+        ),
+        initialAccounts: const [
+          SipAccountConfig(
+            username: 'd_u1',
+            phoneNumber: '+12025550187',
+            domain: 'webrtc.local',
+            registrarUri: 'sip:webrtc.local:5061;transport=tls',
+            password: 'pw',
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(MaterialApp(home: HomeShell(core: core)));
+      await tester.pumpAndSettle();
+
+      expect(find.text('开启后台与锁屏来电提醒'), findsOneWidget);
+      await tester.tap(find.text('开启下一项'));
+      await tester.pump();
+      expect(core.openedTargets, ['battery']);
+
+      core.readiness = const BackgroundReadiness(
+        supported: true,
+        notificationsEnabled: true,
+        fullScreenIntentAllowed: true,
+        ignoringBatteryOptimizations: true,
+        incomingChannelReady: true,
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      expect(find.text('后台与锁屏来电已就绪'), findsOneWidget);
+      await tester.tap(find.text('完成'));
+      await tester.pumpAndSettle();
+      expect(find.text('后台与锁屏来电已就绪'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'ActiveCallPage supports 1-tap speaker and Bluetooth route picker sheet',
+    (tester) async {
+      _setPhoneViewport(tester);
+      final core = FakePhoneCore();
+      final controller = PhoneController(core: core);
+      addTearDown(controller.dispose);
+      await controller.start();
+      await controller.setDemoMode(true);
+      controller.setNumber('10086');
+      await controller.dial();
+
+      // Case 1: Only earpiece + speaker -> 1-tap toggles speaker directly.
+      await tester.pumpWidget(
+        MaterialApp(home: ActiveCallPage(controller: controller)),
+      );
+      await tester.pump();
+      await tester.tap(find.byTooltip('免提'));
+      await tester.pump();
+      expect(controller.audioRoute, AudioRoute.speaker);
+      expect(find.text('选择音频输出'), findsNothing);
+
+      // Case 2: Bluetooth headset connected -> opens route picker sheet and switches.
+      core.setAvailableAudioRoutes(const [
+        AudioRouteDevice(route: AudioRoute.bluetooth, label: 'AirPods Pro', deviceId: 42),
+        AudioRouteDevice(route: AudioRoute.earpiece, label: '听筒', deviceId: 1),
+        AudioRouteDevice(route: AudioRoute.speaker, label: '扬声器', deviceId: 2),
+      ]);
+      await tester.pump();
+      await tester.tap(find.byTooltip('免提'));
+      await tester.pumpAndSettle();
+      expect(find.text('选择音频输出'), findsOneWidget);
+      expect(find.text('AirPods Pro'), findsOneWidget);
+
+      await tester.tap(find.text('AirPods Pro'));
+      await tester.pumpAndSettle();
+      expect(controller.audioRoute, AudioRoute.bluetooth);
+      expect(find.text('蓝牙'), findsOneWidget);
+    },
+  );
 }
 
 class _StreamingBatchFakeCore extends FakePhoneCore {
@@ -319,7 +409,7 @@ class _StreamingBatchFakeCore extends FakePhoneCore {
 }
 
 class _WidgetReadinessFakeCore extends FakePhoneCore {
-  _WidgetReadinessFakeCore(this.readiness);
+  _WidgetReadinessFakeCore(this.readiness, {super.initialAccounts});
 
   BackgroundReadiness readiness;
   final List<String> openedTargets = [];

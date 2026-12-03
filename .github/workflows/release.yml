@@ -32,10 +32,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install Android NDK 28 & SWIG
+      - name: Install Android NDK 28, CMake & SWIG
         run: |
           sudo apt-get update
-          sudo apt-get install -y swig
+          sudo apt-get install -y swig cmake
           SDKMANAGER="$(find "${ANDROID_HOME}/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "ndk;28.2.13676358"
@@ -49,8 +49,8 @@ jobs:
           path: |
             android/app/src/main/jniLibs/arm64-v8a/*.so
             android/app/src/main/java/org/pjsip/pjsua2
-          key: pjsip-2.17-openssl-3.0.16-ndk-28.2.13676358-arm64-${{ hashFiles('scripts/build-pjsip-android.sh') }}
-      - name: Build PJSIP 2.17 + OpenSSL 3.0.16 from source
+          key: pjsip-2.17-openssl-3.0.16-opus-1.5.2-ndk-28.2.13676358-arm64-${{ hashFiles('scripts/build-pjsip-android.sh') }}
+      - name: Build PJSIP 2.17 + OpenSSL 3.0.16 + libopus 1.5.2 from source
         if: steps.cache-pjsip.outputs.cache-hit != 'true'
         run: ANDROID_NDK_ROOT="${ANDROID_HOME}/ndk/28.2.13676358" ./scripts/build-pjsip-android.sh --abis arm64-v8a --sync-java
       - run: flutter pub get
@@ -88,14 +88,42 @@ jobs:
           cp LICENSE release-assets/LICENSE.txt
           cp THIRD_PARTY_NOTICES.md release-assets/THIRD_PARTY_NOTICES.md
           (
+            CHANGELOG_PATH="$PWD/CHANGELOG.md"
             cd release-assets
             sha256sum *.apk > SHA256SUMS.txt
             cat SHA256SUMS.txt
             APK_SHA256="$(sha256sum "${APK_NAME}" | awk '{print $1}')"
             APK_SIZE="$(wc -c < "${APK_NAME}")"
             PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            export BUILD_NAME VERSION BUILD_NUMBER PUB_DATE APK_NAME APK_SHA256 APK_SIZE
-            python3 -c 'import json, os; v = os.environ["VERSION"]; repo = os.environ["GITHUB_REPOSITORY"]; name = os.environ["APK_NAME"]; print(json.dumps({"version": os.environ["BUILD_NAME"], "tag": v, "build_number": int(os.environ["BUILD_NUMBER"]), "pub_date": os.environ["PUB_DATE"], "notes": "SimHub Phone Android " + v, "apk_name": name, "apk_url": f"https://github.com/{repo}/releases/download/{v}/{name}", "sha256": os.environ["APK_SHA256"], "size": int(os.environ["APK_SIZE"])}, indent=2))' > latest.json
+            export BUILD_NAME VERSION BUILD_NUMBER PUB_DATE APK_NAME APK_SHA256 APK_SIZE CHANGELOG_PATH
+            python3 - <<'PY'
+          import json, os, pathlib, re
+
+          v = os.environ["VERSION"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          name = os.environ["APK_NAME"]
+          notes = f"SimHub Phone Android {v}"
+          changelog_file = pathlib.Path(os.environ["CHANGELOG_PATH"])
+          if changelog_file.is_file():
+              text = changelog_file.read_text(encoding="utf-8")
+              m = re.search(rf"^##\s+\[{re.escape(v)}\][^\n]*\n(.*?)(?=^##\s+\[|\Z)", text, re.M | re.S)
+              if m and m.group(1).strip():
+                  notes = m.group(1).strip()
+
+          pathlib.Path("RELEASE_NOTES.md").write_text(notes + "\n", encoding="utf-8")
+          payload = {
+              "version": os.environ["BUILD_NAME"],
+              "tag": v,
+              "build_number": int(os.environ["BUILD_NUMBER"]),
+              "pub_date": os.environ["PUB_DATE"],
+              "notes": notes,
+              "apk_name": name,
+              "apk_url": f"https://github.com/{repo}/releases/download/{v}/{name}",
+              "sha256": os.environ["APK_SHA256"],
+              "size": int(os.environ["APK_SIZE"]),
+          }
+          pathlib.Path("latest.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
             cat latest.json
           )
       - uses: actions/upload-artifact@v4
@@ -106,5 +134,11 @@ jobs:
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
-          files: release-assets/*
+          files: |
+            release-assets/*.apk
+            release-assets/SHA256SUMS.txt
+            release-assets/latest.json
+            release-assets/LICENSE.txt
+            release-assets/THIRD_PARTY_NOTICES.md
+          body_path: release-assets/RELEASE_NOTES.md
           generate_release_notes: true

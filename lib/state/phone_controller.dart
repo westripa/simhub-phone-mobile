@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 
 import '../core/call_history_store.dart';
 import '../core/debug_sip_config.dart';
@@ -9,6 +8,7 @@ import '../core/fake_phone_core.dart';
 import '../core/phone_core.dart';
 import '../core/provisioning.dart';
 import '../models/phone_models.dart';
+import '../models/sound_settings.dart';
 import '../utils/format.dart';
 
 class CallBannerNotice {
@@ -80,6 +80,20 @@ class PhoneController extends ChangeNotifier {
           notifyListeners();
         }
       }),
+      _core.availableAudioRoutes.listen((routes) {
+        if ((!demoMode || _core is FakePhoneCore) && routes.isNotEmpty) {
+          availableAudioRoutes = routes;
+          notifyListeners();
+        }
+      }),
+      _core.ringSilenced.listen((silenced) {
+        ringSilenced = silenced;
+        notifyListeners();
+      }),
+      _core.ringtonePreviewPlaying.listen((playing) {
+        ringtonePreviewPlaying = playing;
+        notifyListeners();
+      }),
     ];
   }
 
@@ -98,11 +112,27 @@ class PhoneController extends ChangeNotifier {
   CoreCall? call;
   CoreRegistration registration = CoreRegistration.unregistered;
   AudioRoute audioRoute = AudioRoute.earpiece;
+  List<AudioRouteDevice> availableAudioRoutes = const [
+    AudioRouteDevice(route: AudioRoute.earpiece, label: '听筒'),
+    AudioRouteDevice(route: AudioRoute.speaker, label: '扬声器'),
+  ];
   CallBannerNotice? callNotice;
   BackgroundReadiness? backgroundReadiness;
+  PhoneSoundSettings soundSettings = const PhoneSoundSettings();
+  SoundEnvironment soundEnvironment = const SoundEnvironment();
+  bool ringSilenced = false;
+  bool ringtonePreviewPlaying = false;
 
   CallEndInfo? _pendingEndInfo;
   bool _started = false;
+  bool _disposed = false;
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) {
+      super.notifyListeners();
+    }
+  }
 
   List<PhoneLine> get lines => demoMode
       ? const [_demoLine]
@@ -170,6 +200,12 @@ class PhoneController extends ChangeNotifier {
           notifyListeners();
         }
       }),
+      demo.availableAudioRoutes.listen((routes) {
+        if (demoMode && routes.isNotEmpty) {
+          availableAudioRoutes = routes;
+          notifyListeners();
+        }
+      }),
     ];
     return demo;
   }
@@ -206,7 +242,109 @@ class PhoneController extends ChangeNotifier {
       await _core.register();
     }
     await refreshBackgroundReadiness();
+    await refreshSoundSettings();
     notifyListeners();
+  }
+
+  Future<void> refreshSoundSettings() async {
+    try {
+      final result = await _core.loadSoundSettings();
+      soundSettings = result.settings;
+      soundEnvironment = result.environment;
+      notifyListeners();
+    } catch (_) {
+      // Ignore on unsupported platforms or when native core is absent.
+    }
+  }
+
+  Future<void> updateSoundSettings(PhoneSoundSettings next) async {
+    soundSettings = next;
+    notifyListeners();
+    try {
+      soundSettings = await _core.saveSoundSettings(next);
+      notifyListeners();
+    } catch (_) {
+      // Keep local in-memory preference if persistence fails.
+    }
+  }
+
+  Future<PickedSystemRingtone?> pickSystemRingtone() async {
+    final picked = await _core.pickSystemRingtone();
+    if (picked == null) return null;
+    final next = soundSettings.copyWith(
+      ringtoneMode: picked.mode,
+      ringtoneUri: picked.uri,
+      ringtoneTitle: picked.title,
+    );
+    await updateSoundSettings(next);
+    return picked;
+  }
+
+  Future<ImportedCustomRingtone?> pickCustomRingtone() async {
+    final imported = await _core.pickCustomRingtone();
+    if (imported == null) return null;
+    final next = soundSettings.copyWith(
+      ringtoneMode: RingtoneMode.customFile,
+      customFilePath: imported.filePath,
+      customFileName: imported.fileName,
+      customDurationMs: imported.durationMs,
+    );
+    await updateSoundSettings(next);
+    return imported;
+  }
+
+  Future<void> removeCustomRingtone() async {
+    await stopRingtonePreview();
+    await _core.deleteCustomRingtone();
+    final nextMode = soundSettings.ringtoneMode == RingtoneMode.customFile
+        ? RingtoneMode.systemDefault
+        : soundSettings.ringtoneMode;
+    await updateSoundSettings(
+      soundSettings.copyWith(
+        ringtoneMode: nextMode,
+        customFilePath: '',
+        customFileName: '',
+        customDurationMs: 0,
+      ),
+    );
+  }
+
+  Future<RingtonePreviewResult> startRingtonePreview() async {
+    final result = await _core.startRingtonePreview();
+    if (result.started) {
+      ringtonePreviewPlaying = true;
+      notifyListeners();
+    }
+    return result;
+  }
+
+  Future<void> updateRingtonePreviewVolume(int volume) =>
+      _core.updateRingtonePreviewVolume(volume);
+
+  Future<void> stopRingtonePreview() async {
+    await _core.stopRingtonePreview();
+    if (ringtonePreviewPlaying) {
+      ringtonePreviewPlaying = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> previewHapticStrength(HapticStrength strength) =>
+      _core.previewHapticStrength(strength);
+
+  Future<void> previewVibrationPattern(VibrationPattern pattern) =>
+      _core.previewVibrationPattern(pattern);
+
+  Future<void> silenceIncomingRing() async {
+    if (!ringSilenced) {
+      ringSilenced = true;
+      notifyListeners();
+    }
+    if (demoMode) {
+      await _core.stopRingtonePreview();
+    } else {
+      await _core.silenceIncomingRing();
+    }
   }
 
   Future<void> refreshBackgroundReadiness() async {
@@ -496,18 +634,21 @@ class PhoneController extends ChangeNotifier {
     if (call != null || number.length >= 20) return;
     if (callNotice != null) callNotice = null;
     number += digit;
+    unawaited(_core.triggerDialKeyFeedback(digit).catchError((_) {}));
     notifyListeners();
   }
 
   void backspace() {
     if (number.isEmpty) return;
     number = number.substring(0, number.length - 1);
+    unawaited(_core.triggerHaptic('key').catchError((_) {}));
     notifyListeners();
   }
 
   void clearNumber() {
     if (number.isEmpty) return;
     number = '';
+    unawaited(_core.triggerHaptic('action').catchError((_) {}));
     notifyListeners();
   }
 
@@ -521,6 +662,7 @@ class PhoneController extends ChangeNotifier {
     final target = number.trim();
     number = '';
     callNotice = null;
+    unawaited(_core.triggerHaptic('action').catchError((_) {}));
     notifyListeners();
     try {
       await _activeCore.dial(
@@ -559,12 +701,14 @@ class PhoneController extends ChangeNotifier {
   Future<void> answer() async {
     final current = call;
     if (current == null || !current.isIncoming) return;
+    unawaited(_core.triggerHaptic('action').catchError((_) {}));
     await _activeCore.answer(current.id);
   }
 
   Future<void> hangup() async {
     final current = call;
     if (current == null) return;
+    unawaited(_core.triggerHaptic('action').catchError((_) {}));
     try {
       await _activeCore.hangup(current.id);
     } catch (_) {
@@ -578,24 +722,55 @@ class PhoneController extends ChangeNotifier {
   Future<void> toggleMute() async {
     final current = call;
     if (current == null) return;
+    unawaited(_core.triggerHaptic('action').catchError((_) {}));
     await _activeCore.setMute(!current.muted);
   }
 
   Future<void> toggleHold() async {
     final current = call;
     if (current == null || !current.isActive) return;
+    unawaited(_core.triggerHaptic('action').catchError((_) {}));
     await _activeCore.setHold(!current.held);
+  }
+
+  bool get hasExternalAudioDevice => availableAudioRoutes.any(
+        (d) => d.route == AudioRoute.bluetooth || d.route == AudioRoute.wired,
+      );
+
+  Future<void> refreshAudioRoutes() async {
+    try {
+      final routes = await _activeCore.getAvailableAudioRoutes();
+      if (routes.isNotEmpty) {
+        availableAudioRoutes = routes;
+        notifyListeners();
+      }
+    } catch (_) {
+      // Ignore if audio route enumeration is unavailable.
+    }
   }
 
   Future<void> toggleSpeaker() async {
     final current = call;
     if (current == null) return;
     final next = current.speakerOn ? AudioRoute.earpiece : AudioRoute.speaker;
-    await _activeCore.setAudioRoute(next);
+    await selectAudioRoute(next);
+  }
+
+  Future<void> selectAudioRoute(AudioRoute route, {int? deviceId}) async {
+    if (call == null) return;
+    unawaited(_core.triggerHaptic('action').catchError((_) {}));
+    audioRoute = route;
+    final current = call;
+    if (current != null) {
+      call = current.copyWith(speakerOn: route == AudioRoute.speaker);
+    }
+    notifyListeners();
+    await _activeCore.setAudioRoute(route, deviceId: deviceId);
   }
 
   Future<void> sendDtmf(String digit) async {
     if (call == null) return;
+    unawaited(_core.triggerDialKeyFeedback(digit).catchError((_) {}));
     await _activeCore.sendDtmf(digit);
   }
 
@@ -634,7 +809,41 @@ class PhoneController extends ChangeNotifier {
   void _onCallChanged(CoreCall? next) {
     final previous = call;
     call = next;
-    if (previous != null && next == null) _record(previous);
+    final enteringIncoming =
+        next?.phase == CallPhase.incoming && previous?.phase != CallPhase.incoming;
+    final leavingIncoming =
+        previous?.phase == CallPhase.incoming && next?.phase != CallPhase.incoming;
+
+    if (enteringIncoming || next == null) {
+      ringSilenced = false;
+    }
+    if (demoMode) {
+      if (enteringIncoming) {
+        unawaited(
+          _core
+              .startRingtonePreview(loop: true, withVibration: true)
+              .catchError((_) => const RingtonePreviewResult(
+                    started: false,
+                    systemMuted: false,
+                  )),
+        );
+      } else if (leavingIncoming) {
+        unawaited(_core.stopRingtonePreview().catchError((_) {}));
+      }
+    }
+    if (previous != null &&
+        !previous.isIncoming &&
+        previous.phase != CallPhase.active &&
+        next?.phase == CallPhase.active) {
+      unawaited(_core.triggerHaptic('call_connected').catchError((_) {}));
+    }
+    if (previous == null && next != null) {
+      unawaited(refreshAudioRoutes());
+    }
+    if (previous != null && next == null) {
+      unawaited(_core.triggerHaptic('call_ended').catchError((_) {}));
+      _record(previous);
+    }
     notifyListeners();
   }
 
@@ -649,7 +858,6 @@ class PhoneController extends ChangeNotifier {
         message: summary.noticeMessage!,
         isWarning: summary.isWarning,
       );
-      _triggerCallNoticeHaptic();
     }
 
     final answeredAt = finished.answeredAt;
@@ -676,16 +884,10 @@ class PhoneController extends ChangeNotifier {
     unawaited(historyStore?.save(history));
   }
 
-  void _triggerCallNoticeHaptic() {
-    try {
-      unawaited(HapticFeedback.mediumImpact().catchError((_) {}));
-    } catch (_) {
-      // Headless unit tests do not initialize ServicesBinding.
-    }
-  }
-
   @override
   void dispose() {
+    _disposed = true;
+    unawaited(_core.stopRingtonePreview().catchError((_) {}));
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }

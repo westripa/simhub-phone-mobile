@@ -12,10 +12,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.wifi.WifiManager
@@ -25,6 +25,9 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
+import local.simhub.phone.audio.AudioRouteHelper
+import local.simhub.phone.audio.DialpadFeedbackHelper
+import local.simhub.phone.audio.IncomingRingController
 import local.simhub.phone.update.AppUpdateHelper
 import org.json.JSONArray
 import org.json.JSONObject
@@ -38,8 +41,9 @@ import java.time.Instant
 class PhoneCallService : Service() {
     companion object {
         private const val TAG = "PhoneCallService"
-        const val CHANNEL_INCOMING = "incoming_calls_v2"
+        const val CHANNEL_INCOMING = "incoming_calls_v3"
         private const val LEGACY_CHANNEL_INCOMING = "incoming_calls"
+        private const val LEGACY_CHANNEL_INCOMING_V2 = "incoming_calls_v2"
         private const val CHANNEL_ACTIVE = "ongoing_calls"
         private const val CHANNEL_READY = "sip_ready"
         private const val NOTIFICATION_READY = 1000
@@ -117,6 +121,7 @@ class PhoneCallService : Service() {
                 "call" -> {
                     val call = event["call"] as? Map<*, *>
                     if (call == null) {
+                        IncomingRingController.stopRinging(context)
                         PhoneRuntime.telecomConnection?.markEnded()
                         PhoneRuntime.telecomConnection = null
                         PhoneRuntime.telecomCallId = null
@@ -130,6 +135,7 @@ class PhoneCallService : Service() {
                         val transferReason = call["transfer_reason"]?.toString().orEmpty()
                         when (call["phase"]?.toString()) {
                             "incoming" -> {
+                                IncomingRingController.startRinging(context, callId)
                                 if (PhoneRuntime.telecomCallId != callId) {
                                     PhoneRuntime.telecomCallId = callId
                                     SimHubConnectionService.reportIncoming(context, callId, peer)
@@ -137,6 +143,7 @@ class PhoneCallService : Service() {
                                 incoming(context, callId, peer, ownNumber, transferSource, transferReason)
                             }
                             "active" -> {
+                                IncomingRingController.stopRinging(context)
                                 PhoneRuntime.telecomConnection?.markActive()
                                 active(context, callId, peer, ownNumber)
                             }
@@ -311,36 +318,14 @@ class PhoneCallService : Service() {
             }
         }
 
-        fun isHardwareSpeakerActive(context: Context): Boolean {
-            val audio = context.getSystemService(AudioManager::class.java) ?: return false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val dev = audio.communicationDevice
-                if (dev != null) {
-                    return dev.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                }
-            }
-            @Suppress("DEPRECATION")
-            return audio.isSpeakerphoneOn
-        }
+        fun isHardwareSpeakerActive(context: Context): Boolean =
+            AudioRouteHelper.currentRoute(context) == AudioRouteHelper.ROUTE_SPEAKER
 
         fun setSpeaker(context: Context, on: Boolean) {
-            val audio = context.getSystemService(AudioManager::class.java) ?: return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                audio.mode = AudioManager.MODE_IN_COMMUNICATION
-                val type = if (on) {
-                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                } else {
-                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                }
-                val device = audio.availableCommunicationDevices.firstOrNull { it.type == type }
-                if (device != null) {
-                    val accepted = audio.setCommunicationDevice(device)
-                    Log.i(TAG, "setCommunicationDevice speaker=$on accepted=$accepted")
-                }
-            }
-            @Suppress("DEPRECATION")
-            runCatching { audio.isSpeakerphoneOn = on }
-                .onFailure { Log.e(TAG, "isSpeakerphoneOn failed", it) }
+            AudioRouteHelper.applyRoute(
+                context,
+                if (on) AudioRouteHelper.ROUTE_SPEAKER else AudioRouteHelper.ROUTE_EARPIECE,
+            )
         }
 
         private fun start(context: Context, intent: Intent) {
@@ -364,6 +349,8 @@ class PhoneCallService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var connectivityManager: ConnectivityManager? = null
     private var lastNetworkHandle: Long? = null
+    private var audioDeviceCallback: AudioDeviceCallback? = null
+    private var commDeviceListener: Any? = null
     private var screenReceiverRegistered = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -480,6 +467,7 @@ class PhoneCallService : Service() {
                 }
             }
             ACTION_READY -> {
+                IncomingRingController.stopRinging(applicationContext)
                 stopRingWakeLock()
                 showCurrentNotification()
                 return if (hasEnabledAccounts()) START_STICKY else START_NOT_STICKY
@@ -490,6 +478,7 @@ class PhoneCallService : Service() {
                 val ownNumber = intent.getStringExtra(EXTRA_OWN_NUMBER).orEmpty()
                 val transferSource = intent.getStringExtra(EXTRA_TRANSFER_SOURCE).orEmpty()
                 val transferReason = intent.getStringExtra(EXTRA_TRANSFER_REASON).orEmpty()
+                IncomingRingController.startRinging(applicationContext, callId)
                 acquireRingWakeLock()
                 manager.cancel(NOTIFICATION_READY)
                 manager.cancel(NOTIFICATION_ACTIVE)
@@ -503,6 +492,7 @@ class PhoneCallService : Service() {
                 val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_STICKY
                 val peer = intent.getStringExtra(EXTRA_PEER).orEmpty()
                 val ownNumber = intent.getStringExtra(EXTRA_OWN_NUMBER).orEmpty()
+                IncomingRingController.stopRinging(applicationContext)
                 stopRingWakeLock()
                 startCallAudio()
                 manager.cancel(NOTIFICATION_READY)
@@ -512,12 +502,14 @@ class PhoneCallService : Service() {
             }
             ACTION_ANSWER -> {
                 val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_STICKY
+                IncomingRingController.stopRinging(applicationContext)
                 stopRingWakeLock()
                 PhoneRuntime.core?.answer(callId)
                 return START_STICKY
             }
             ACTION_HANGUP -> {
                 val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_STICKY
+                IncomingRingController.stopRinging(applicationContext)
                 stopRingWakeLock()
                 PhoneRuntime.core?.hangup(callId)
                 return if (hasEnabledAccounts()) START_STICKY else START_NOT_STICKY
@@ -539,6 +531,8 @@ class PhoneCallService : Service() {
             connectivityManager?.unregisterNetworkCallback(networkCallback)
         }
         connectivityManager = null
+        IncomingRingController.stopAll(applicationContext)
+        DialpadFeedbackHelper.release()
         stopRingWakeLock()
         stopCallAudio()
         PhoneRuntime.core?.dispose()
@@ -554,6 +548,7 @@ class PhoneCallService : Service() {
     private fun showCurrentNotification() {
         val call = PhoneRuntime.lastCall?.get("call") as? Map<*, *>
         if (call == null) {
+            IncomingRingController.stopRinging(applicationContext)
             showReady()
             return
         }
@@ -571,16 +566,22 @@ class PhoneCallService : Service() {
                     incomingNotification(callId, peer, ownNumber, transferSource, transferReason),
                 )
             } else {
+                IncomingRingController.stopRinging(applicationContext)
                 showReady()
             }
             "active" -> if (callId != null) {
+                IncomingRingController.stopRinging(applicationContext)
                 manager.cancel(NOTIFICATION_READY)
                 manager.cancel(NOTIFICATION_INCOMING)
                 showForeground(NOTIFICATION_ACTIVE, activeNotification(callId, peer, ownNumber))
             } else {
+                IncomingRingController.stopRinging(applicationContext)
                 showReady()
             }
-            else -> showReady()
+            else -> {
+                IncomingRingController.stopRinging(applicationContext)
+                showReady()
+            }
         }
     }
 
@@ -596,14 +597,18 @@ class PhoneCallService : Service() {
         val audio = getSystemService(AudioManager::class.java)
         audioManager = audio
         audio.mode = AudioManager.MODE_IN_COMMUNICATION
-        val wantSpeaker = (PhoneRuntime.core?.isSpeakerOn() == true) ||
-            (PhoneRuntime.telecomConnection?.isSystemSpeakerActive() == true) ||
-            isHardwareSpeakerActive(applicationContext)
-        if (wantSpeaker) {
-            setSpeaker(applicationContext, true)
-            PhoneRuntime.telecomConnection?.setSpeaker(true)
+        val core = PhoneRuntime.core
+        val desiredRoute = core?.pendingUserAudioRoute()
+            ?: core?.currentAudioRoute()?.takeIf { it != AudioRouteHelper.ROUTE_EARPIECE }
+            ?: PhoneRuntime.telecomConnection?.currentSystemRoute()?.takeIf { it != AudioRouteHelper.ROUTE_EARPIECE }
+            ?: AudioRouteHelper.preferredInitialRoute(applicationContext)
+        if (desiredRoute != AudioRouteHelper.ROUTE_EARPIECE) {
+            AudioRouteHelper.applyRoute(applicationContext, desiredRoute)
+            PhoneRuntime.telecomConnection?.setCallAudioRoute(desiredRoute)
         }
-        PhoneRuntime.core?.syncHardwareAudioRoute(if (wantSpeaker) "speaker" else "earpiece")
+        core?.emitAudioRoutes(AudioRouteHelper.listAvailableRoutes(applicationContext))
+        core?.syncHardwareAudioRoute(AudioRouteHelper.currentRoute(applicationContext))
+        registerAudioCallbacks(audio)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
                 .setAudioAttributes(
@@ -642,11 +647,8 @@ class PhoneCallService : Service() {
         wifiLock?.let { if (it.isHeld) it.release() }
         wifiLock = null
         audioManager?.let { audio ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runCatching { audio.clearCommunicationDevice() }
-            }
-            @Suppress("DEPRECATION")
-            runCatching { audio.isSpeakerphoneOn = false }
+            unregisterAudioCallbacks(audio)
+            AudioRouteHelper.clearRoute(applicationContext)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 focusRequest?.let { audio.abandonAudioFocusRequest(it) }
             } else {
@@ -656,8 +658,52 @@ class PhoneCallService : Service() {
             audio.mode = AudioManager.MODE_NORMAL
         }
         PhoneRuntime.core?.resetCallAudioState()
+        PhoneRuntime.core?.emitAudioRoutes(AudioRouteHelper.listAvailableRoutes(applicationContext))
         focusRequest = null
         audioManager = null
+    }
+
+    private fun registerAudioCallbacks(audio: AudioManager) {
+        val deviceCb = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                refreshAudioRoutesSnapshot()
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                refreshAudioRoutesSnapshot()
+            }
+        }
+        audioDeviceCallback = deviceCb
+        runCatching { audio.registerAudioDeviceCallback(deviceCb, mainHandler) }
+            .onFailure { Log.w(TAG, "registerAudioDeviceCallback failed: ${it.message}") }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val listener = AudioManager.OnCommunicationDeviceChangedListener {
+                refreshAudioRoutesSnapshot()
+            }
+            commDeviceListener = listener
+            runCatching { audio.addOnCommunicationDeviceChangedListener(mainExecutor, listener) }
+                .onFailure { Log.w(TAG, "addOnCommunicationDeviceChangedListener failed: ${it.message}") }
+        }
+    }
+
+    private fun unregisterAudioCallbacks(audio: AudioManager) {
+        audioDeviceCallback?.let { cb ->
+            runCatching { audio.unregisterAudioDeviceCallback(cb) }
+        }
+        audioDeviceCallback = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (commDeviceListener as? AudioManager.OnCommunicationDeviceChangedListener)?.let { l ->
+                runCatching { audio.removeOnCommunicationDeviceChangedListener(l) }
+            }
+        }
+        commDeviceListener = null
+    }
+
+    private fun refreshAudioRoutesSnapshot() {
+        val core = PhoneRuntime.core ?: return
+        core.emitAudioRoutes(AudioRouteHelper.listAvailableRoutes(applicationContext))
+        core.syncHardwareAudioRoute(AudioRouteHelper.currentRoute(applicationContext))
     }
 
     private fun acquireRingWakeLock() {
@@ -718,22 +764,19 @@ class PhoneCallService : Service() {
     private fun createChannels() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_INCOMING) }
+        runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_INCOMING_V2) }
         val incoming = NotificationChannel(
             CHANNEL_INCOMING,
             "来电",
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
             description = "SIP 来电"
-            enableVibration(true)
-            vibrationPattern = longArrayOf(0, 800, 600, 800)
+            // Incoming ringtone & vibration are owned by IncomingRingController so the app
+            // supports custom/system ringtones, vibration patterns, and volume-key silencing.
+            enableVibration(false)
+            setSound(null, null)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             runCatching { setBypassDnd(true) }
-            setSound(
-                RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                    .build(),
-            )
         }
         val active = NotificationChannel(
             CHANNEL_ACTIVE,
@@ -865,9 +908,7 @@ class PhoneCallService : Service() {
                 declinePending,
             )
         }
-        val notification = builder.build()
-        notification.flags = notification.flags or Notification.FLAG_INSISTENT
-        return notification
+        return builder.build()
     }
 
     private fun activeNotification(callId: String, peer: String, ownNumber: String): Notification {

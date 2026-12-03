@@ -14,6 +14,7 @@ import android.telecom.PhoneAccount
 import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
 import android.util.Log
+import local.simhub.phone.audio.IncomingRingController
 
 /**
  * Self-managed ConnectionService. Telecom uses it to treat the SIP call as a
@@ -162,6 +163,7 @@ class SimHubConnection(
     }
 
     override fun onAnswer() {
+        PhoneRuntime.context?.let { IncomingRingController.stopRinging(it) }
         if (callId.isNotBlank()) {
             PhoneRuntime.core?.answer(callId)
             setActive()
@@ -169,18 +171,21 @@ class SimHubConnection(
     }
 
     override fun onReject() {
+        PhoneRuntime.context?.let { IncomingRingController.stopRinging(it) }
         hangup()
         setDisconnected(DisconnectCause(DisconnectCause.REJECTED))
         destroy()
     }
 
     override fun onDisconnect() {
+        PhoneRuntime.context?.let { IncomingRingController.stopRinging(it) }
         hangup()
         setDisconnected(DisconnectCause(DisconnectCause.LOCAL))
         destroy()
     }
 
     override fun onAbort() {
+        PhoneRuntime.context?.let { IncomingRingController.stopRinging(it) }
         hangup()
         setDisconnected(DisconnectCause(DisconnectCause.CANCELED))
         destroy()
@@ -191,11 +196,20 @@ class SimHubConnection(
     }
 
     fun markActive() {
+        PhoneRuntime.context?.let { IncomingRingController.stopRinging(it) }
         if (state != STATE_ACTIVE) setActive()
     }
 
     fun isSystemSpeakerActive(): Boolean =
         callAudioState?.route == CallAudioState.ROUTE_SPEAKER
+
+    fun currentSystemRoute(): String? = when (callAudioState?.route) {
+        CallAudioState.ROUTE_SPEAKER -> "speaker"
+        CallAudioState.ROUTE_BLUETOOTH -> "bluetooth"
+        CallAudioState.ROUTE_WIRED_HEADSET -> "wired"
+        CallAudioState.ROUTE_EARPIECE -> "earpiece"
+        else -> null
+    }
 
     override fun onCallAudioStateChanged(state: CallAudioState?) {
         super.onCallAudioStateChanged(state)
@@ -203,25 +217,41 @@ class SimHubConnection(
         val routeName = when (audioState.route) {
             CallAudioState.ROUTE_SPEAKER -> "speaker"
             CallAudioState.ROUTE_BLUETOOTH -> "bluetooth"
+            CallAudioState.ROUTE_WIRED_HEADSET -> "wired"
             else -> "earpiece"
         }
         Log.i("SimHubTelecom", "onCallAudioStateChanged route=$routeName")
         val core = PhoneRuntime.core ?: return
-        if (core.hasPendingUserSpeakerOverride() && audioState.route == CallAudioState.ROUTE_EARPIECE) {
-            setSpeaker(true)
+        val pending = core.pendingUserAudioRoute()
+        if (pending != null && pending != routeName && routeName == "earpiece") {
+            setCallAudioRoute(pending)
             return
         }
-        if (audioState.route == CallAudioState.ROUTE_SPEAKER) {
-            core.clearPendingUserSpeakerOverride()
+        if (pending == routeName) {
+            core.clearPendingUserAudioRoute()
         }
         core.syncHardwareAudioRoute(routeName)
+        PhoneRuntime.context?.let { ctx ->
+            core.emitAudioRoutes(local.simhub.phone.audio.AudioRouteHelper.listAvailableRoutes(ctx))
+        }
     }
 
     fun setSpeaker(on: Boolean) {
-        setAudioRoute(if (on) CallAudioState.ROUTE_SPEAKER else CallAudioState.ROUTE_EARPIECE)
+        setCallAudioRoute(if (on) "speaker" else "earpiece")
+    }
+
+    fun setCallAudioRoute(route: String) {
+        val target = when (route.trim().lowercase()) {
+            "speaker" -> CallAudioState.ROUTE_SPEAKER
+            "bluetooth" -> CallAudioState.ROUTE_BLUETOOTH
+            "wired" -> CallAudioState.ROUTE_WIRED_HEADSET
+            else -> CallAudioState.ROUTE_EARPIECE
+        }
+        setAudioRoute(target)
     }
 
     fun markEnded() {
+        PhoneRuntime.context?.let { IncomingRingController.stopRinging(it) }
         if (state == STATE_DISCONNECTED) return
         setDisconnected(DisconnectCause(DisconnectCause.REMOTE))
         destroy()

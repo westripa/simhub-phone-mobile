@@ -36,6 +36,8 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -710,6 +712,24 @@ class QrScanActivity : Activity() {
             rightMargin = dp(16)
         }
         root.addView(bottomContainer, hintParams)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            )
+            topBar.setPadding(
+                dp(16) + bars.left,
+                maxOf(dp(12), bars.top + dp(8)),
+                dp(16) + bars.right,
+                dp(14),
+            )
+            val lp = bottomContainer.layoutParams as FrameLayout.LayoutParams
+            lp.bottomMargin = bars.bottom + dp(24)
+            lp.leftMargin = dp(16) + bars.left
+            lp.rightMargin = dp(16) + bars.right
+            bottomContainer.layoutParams = lp
+            insets
+        }
+        ViewCompat.requestApplyInsets(root)
         return root
     }
 

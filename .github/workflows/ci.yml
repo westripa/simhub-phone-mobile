@@ -34,10 +34,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install Android NDK 28 & SWIG
+      - name: Install Android NDK 28, CMake & SWIG
         run: |
           sudo apt-get update
-          sudo apt-get install -y swig
+          sudo apt-get install -y swig cmake
           SDKMANAGER="$(find "${ANDROID_HOME}/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "ndk;28.2.13676358"
@@ -51,8 +51,8 @@ jobs:
           path: |
             android/app/src/main/jniLibs/arm64-v8a/*.so
             android/app/src/main/java/org/pjsip/pjsua2
-          key: pjsip-2.17-openssl-3.0.16-ndk-28.2.13676358-arm64-${{ hashFiles('scripts/build-pjsip-android.sh') }}
-      - name: Build PJSIP 2.17 + OpenSSL 3.0.16 from source
+          key: pjsip-2.17-openssl-3.0.16-opus-1.5.2-ndk-28.2.13676358-arm64-${{ hashFiles('scripts/build-pjsip-android.sh') }}
+      - name: Build PJSIP 2.17 + OpenSSL 3.0.16 + libopus 1.5.2 from source
         if: steps.cache-pjsip.outputs.cache-hit != 'true'
         run: ANDROID_NDK_ROOT="${ANDROID_HOME}/ndk/28.2.13676358" ./scripts/build-pjsip-android.sh --abis arm64-v8a --sync-java
       - run: flutter pub get
