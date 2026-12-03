@@ -193,13 +193,16 @@ EOF
   cp "$SYSROOT_LIB/$ndk_triple/libc++_shared.so" "$JNILIBS_DIR/$abi/libc++_shared.so"
 
   if [ "$SYNC_JAVA" = "1" ]; then
-    local generated_java
-    generated_java="$(find pjsip-apps/src/swig/java -type d -path '*/org/pjsip/pjsua2' | head -n 1)"
-    if [ -n "$generated_java" ]; then
-      rm -rf "$JAVA_DIR"
-      mkdir -p "$JAVA_DIR"
-      cp "$generated_java"/*.java "$JAVA_DIR/"
+    local endpoint_java generated_java
+    endpoint_java="$(find pjsip-apps/src/swig/java -type f -path '*/org/pjsip/pjsua2/Endpoint.java' | head -n 1)"
+    if [ -z "$endpoint_java" ]; then
+      echo "Failed to locate generated SWIG Java sources (Endpoint.java) under pjsip-apps/src/swig/java" >&2
+      exit 1
     fi
+    generated_java="$(dirname "$endpoint_java")"
+    rm -rf "$JAVA_DIR"
+    mkdir -p "$JAVA_DIR"
+    cp "$generated_java"/*.java "$JAVA_DIR/"
   fi
   popd >/dev/null
 }

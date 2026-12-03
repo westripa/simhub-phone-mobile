@@ -37,7 +37,7 @@ val requestedAbis =
 android {
     namespace = "local.simhub.phone"
     compileSdk = flutter.compileSdkVersion
-    ndkVersion = flutter.ndkVersion
+    ndkVersion = (project.findProperty("ndkVersion") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: flutter.ndkVersion
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
