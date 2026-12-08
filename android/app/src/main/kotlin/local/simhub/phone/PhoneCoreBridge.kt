@@ -24,6 +24,7 @@ class PhoneCoreBridge(
     private val onScanQrRequested: ((Boolean, MethodChannel.Result) -> Unit)? = null,
     private val onPickSystemRingtone: ((MethodChannel.Result) -> Unit)? = null,
     private val onPickCustomRingtone: ((MethodChannel.Result) -> Unit)? = null,
+    private val onRequestMicrophone: (() -> Unit)? = null,
 ) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
 
     private val methods =
@@ -198,7 +199,11 @@ class PhoneCoreBridge(
                 }
                 "openBackgroundSetting" -> {
                     val target = call.argument<String>("target").orEmpty()
-                    BackgroundReadinessHelper.openSetting(requireContext(), target)
+                    if (target == "microphone" && onRequestMicrophone != null) {
+                        onRequestMicrophone.invoke()
+                    } else {
+                        BackgroundReadinessHelper.openSetting(requireContext(), target)
+                    }
                     result.success(null)
                 }
                 "getAppVersion" -> {

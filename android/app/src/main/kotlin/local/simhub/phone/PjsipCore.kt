@@ -736,6 +736,16 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         val ownNum = headerOwn ?: matchedStored.displayNumber
         val transferSrc = headers["x-simhub-transfer"]?.takeIf { it.isNotBlank() }
         val transferReason = headers["x-simhub-transfer-reason"]?.takeIf { it.isNotBlank() }
+        val rawRiskLevel = headers["x-simhub-risk-level"]?.trim()?.lowercase()
+        val parsedRiskLevel = when (rawRiskLevel) {
+            "warn", "suspect", "high_risk" -> rawRiskLevel
+            else -> null
+        }
+        val parsedRiskTag = if (parsedRiskLevel != null) {
+            headers["x-simhub-risk-tag"]?.trim()?.take(48)?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
         val gatewayCallId = headers["x-simhub-call-id"]?.takeIf { it.isNotBlank() }
 
         val call = PjsipCall(this, managed.account, matchedStored.accountKey, prm.callId, incoming = true).apply {
@@ -746,6 +756,8 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
             lineId = headerLineId
             transferSource = transferSrc
             this.transferReason = transferReason
+            this.riskLevel = parsedRiskLevel
+            this.riskTag = parsedRiskTag
             this.gatewayCallId = gatewayCallId
         }
         if (call.peer.isBlank()) {
@@ -953,6 +965,8 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         val ep = Endpoint()
         val epConfig = EpConfig()
         epConfig.uaConfig.userAgent = "SimHub Phone"
+        // Disable PJSIP silence suppression so utterance onsets are never clipped and AI/VoLTE cloud VAD sees continuous frames.
+        epConfig.medConfig.noVad = true
         epConfig.logConfig.level = 3
         epConfig.logConfig.setMsgLogging(0L)
         epConfig.logConfig.writer = logWriter
@@ -1217,6 +1231,8 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
                 "line_id" to call.lineId,
                 "transfer_source" to call.transferSource,
                 "transfer_reason" to call.transferReason,
+                "risk_level" to call.riskLevel,
+                "risk_tag" to call.riskTag,
                 "gateway_call_id" to call.gatewayCallId,
             ),
         )
@@ -1298,6 +1314,8 @@ internal class PjsipCall(
     var lineId: String? = null
     var transferSource: String? = null
     var transferReason: String? = null
+    var riskLevel: String? = null
+    var riskTag: String? = null
     var gatewayCallId: String? = null
     val startedAt: String = Instant.now().toString()
     var answeredAt: String? = null

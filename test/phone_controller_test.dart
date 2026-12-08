@@ -207,10 +207,16 @@ void main() {
     expect(controller.selectedLine.label, 'VIP 专线');
     expect(controller.selectedLine.group, '售后组');
 
-    controller.simulateIncoming(aiTransfer: true);
+    controller.simulateIncoming(
+      aiTransfer: true,
+      riskLevel: 'high_risk',
+      riskTag: 'fraud_suspected',
+    );
     expect(controller.call?.ownNumber, '+15550004002');
     expect(controller.call?.transferSource, 'ai');
     expect(controller.call?.transferReason, '客户申请人工售后');
+    expect(controller.call?.riskLevel, 'high_risk');
+    expect(controller.call?.riskTag, 'fraud_suspected');
 
     await controller.answer();
     expect(controller.call?.phase, CallPhase.active);
@@ -221,6 +227,8 @@ void main() {
     expect(controller.history.first.ownNumber, '+15550004002');
     expect(controller.history.first.transferSource, 'ai');
     expect(controller.history.first.transferReason, '客户申请人工售后');
+    expect(controller.history.first.riskLevel, 'high_risk');
+    expect(controller.history.first.riskTag, 'fraud_suspected');
 
     await controller.setAccountEnabled('+15550004002@sip.example.test', false);
     controller.appendDigit('9');
@@ -531,6 +539,54 @@ void main() {
 
     await controller.openBackgroundSetting('full_screen_intent');
     expect(core.openedTargets, ['full_screen_intent']);
+  });
+
+  test('BackgroundReadiness tracks microphone permission and system mute status', () async {
+    final missingPerm = BackgroundReadiness.fromMap({
+      'supported': true,
+      'notifications_enabled': true,
+      'full_screen_intent_allowed': true,
+      'ignoring_battery_optimizations': true,
+      'incoming_channel_ready': true,
+      'microphone_granted': false,
+      'microphone_muted': false,
+    });
+    expect(missingPerm.microphoneGranted, isFalse);
+    expect(missingPerm.microphoneReady, isFalse);
+    expect(missingPerm.allReady, isFalse);
+
+    final mutedMic = BackgroundReadiness.fromMap({
+      'supported': true,
+      'notifications_enabled': true,
+      'full_screen_intent_allowed': true,
+      'ignoring_battery_optimizations': true,
+      'incoming_channel_ready': true,
+      'microphone_granted': true,
+      'microphone_muted': true,
+    });
+    expect(mutedMic.microphoneMuted, isTrue);
+    expect(mutedMic.microphoneReady, isFalse);
+    expect(mutedMic.allReady, isFalse);
+
+    final core = _ReadinessFakePhoneCore(readiness: mutedMic);
+    final controller = PhoneController(core: core, history: []);
+    addTearDown(controller.dispose);
+    await controller.start();
+    expect(controller.hasMicrophoneWarning, isTrue);
+    expect(controller.systemMicrophoneMuted, isTrue);
+
+    core.readiness = const BackgroundReadiness(
+      supported: true,
+      notificationsEnabled: true,
+      fullScreenIntentAllowed: true,
+      ignoringBatteryOptimizations: true,
+      incomingChannelReady: true,
+      microphoneGranted: true,
+      microphoneMuted: false,
+    );
+    await controller.openBackgroundSetting('unmute_microphone');
+    expect(core.openedTargets, ['unmute_microphone']);
+    expect(controller.hasMicrophoneWarning, isFalse);
   });
 }
 

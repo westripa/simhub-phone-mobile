@@ -21,6 +21,8 @@ class _BackgroundReadinessSheet extends StatelessWidget {
   final PhoneController controller;
 
   String? _nextMissingTarget(BackgroundReadiness r) {
+    if (!r.microphoneGranted) return 'microphone';
+    if (r.microphoneMuted) return 'unmute_microphone';
     if (!r.notificationsEnabled) return 'notifications';
     if (!r.ignoringBatteryOptimizations) return 'battery';
     if (!r.fullScreenIntentAllowed) return 'full_screen_intent';
@@ -61,7 +63,11 @@ class _BackgroundReadinessSheet extends StatelessWidget {
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          allReady ? '后台与锁屏来电已就绪' : '开启后台与锁屏来电提醒',
+                          allReady
+                              ? '后台与锁屏来电已就绪'
+                              : (!readiness.microphoneReady
+                                  ? '开启麦克风与通话权限'
+                                  : '开启后台与锁屏来电提醒'),
                           style:
                               Theme.of(context).textTheme.titleMedium?.copyWith(
                                     fontWeight: FontWeight.w700,
@@ -73,14 +79,34 @@ class _BackgroundReadinessSheet extends StatelessWidget {
                   const SizedBox(height: 8),
                   Text(
                     allReady
-                        ? '全部关键权限已开启，后台保活与锁屏全屏来电提醒均已就绪。'
-                        : '未锁屏退后台可直接弹出来电横幅；开启以下权限可防息屏断线，并在锁屏时自动亮屏弹出全屏来电。',
+                        ? '全部关键权限已开启，麦克风采集、后台保活与锁屏全屏来电提醒均已就绪。'
+                        : '通话需要麦克风权限且系统麦克风未静音；开启以下权限可防息屏断线，并在锁屏时自动亮屏弹出全屏来电。',
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           color: colors.onSurfaceVariant,
                           height: 1.4,
                         ),
                   ),
                   const SizedBox(height: 14),
+                  _ReadinessRow(
+                    ready: readiness.microphoneReady,
+                    title: !readiness.microphoneGranted
+                        ? '麦克风权限'
+                        : (readiness.microphoneMuted ? '系统麦克风开关' : '麦克风已开启'),
+                    subtitle: !readiness.microphoneGranted
+                        ? '未开启将导致通话时对方听不到你说话'
+                        : (readiness.microphoneMuted
+                            ? '当前系统麦克风已静音，通话时对方将听不到声音'
+                            : '已授权且未静音，通话语音采集正常'),
+                    actionLabel: readiness.microphoneGranted && readiness.microphoneMuted
+                        ? '解除静音'
+                        : '去开启',
+                    onOpen: () => controller.openBackgroundSetting(
+                      !readiness.microphoneGranted
+                          ? 'microphone'
+                          : 'unmute_microphone',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
                   _ReadinessRow(
                     ready: readiness.notificationsEnabled,
                     title: '通知权限',
@@ -153,12 +179,14 @@ class _ReadinessRow extends StatelessWidget {
     required this.ready,
     required this.title,
     required this.subtitle,
+    this.actionLabel = '去开启',
     required this.onOpen,
   });
 
   final bool ready;
   final String title;
   final String subtitle;
+  final String actionLabel;
   final VoidCallback onOpen;
 
   @override
@@ -211,7 +239,7 @@ class _ReadinessRow extends StatelessWidget {
                 visualDensity: VisualDensity.compact,
                 padding: const EdgeInsets.symmetric(horizontal: 10),
               ),
-              child: const Text('去开启'),
+              child: Text(actionLabel),
             ),
           ],
         ],

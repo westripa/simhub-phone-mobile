@@ -511,6 +511,8 @@ class FakePhoneCore implements PhoneCore {
     String? lineId,
     String? transferSource,
     String? transferReason,
+    String? riskLevel,
+    String? riskTag,
   }) {
     if (_call != null) return;
     final slot = _accounts.cast<CoreAccountState?>().firstWhere(
@@ -534,6 +536,8 @@ class FakePhoneCore implements PhoneCore {
       lineId: lineId,
       transferSource: transferSource,
       transferReason: transferReason,
+      riskLevel: riskLevel,
+      riskTag: riskTag,
     );
     _calls.add(_call);
   }

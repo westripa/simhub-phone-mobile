@@ -27,6 +27,7 @@ import java.util.concurrent.Executors
 class MainActivity : FlutterActivity() {
     companion object {
         private const val REQ_PERMISSIONS = 1001
+        private const val REQ_MICROPHONE = 1002
         private const val REQ_SCAN_QR = 2001
         private const val REQ_SCAN_QR_BATCH = 2002
         private const val REQ_PICK_RINGTONE = 2003
@@ -72,6 +73,12 @@ class MainActivity : FlutterActivity() {
             missing.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (missing.isNotEmpty()) {
+            if (missing.contains(Manifest.permission.RECORD_AUDIO)) {
+                getSharedPreferences("simhub_phone", MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("mic_permission_requested", true)
+                    .apply()
+            }
             requestPermissions(missing.toTypedArray(), REQ_PERMISSIONS)
         }
     }
@@ -148,7 +155,26 @@ class MainActivity : FlutterActivity() {
             onPickCustomRingtone = { result ->
                 launchCustomAudioPicker(result)
             },
+            onRequestMicrophone = {
+                requestMicrophonePermission()
+            },
         )
+    }
+
+    private fun requestMicrophonePermission() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val prefs = getSharedPreferences("simhub_phone", MODE_PRIVATE)
+        val alreadyRequested = prefs.getBoolean("mic_permission_requested", false)
+        if (!alreadyRequested || shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+            prefs.edit().putBoolean("mic_permission_requested", true).apply()
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MICROPHONE)
+            return
+        }
+        BackgroundReadinessHelper.openSetting(applicationContext, "app_details")
     }
 
     private fun launchSystemRingtonePicker(result: MethodChannel.Result) {

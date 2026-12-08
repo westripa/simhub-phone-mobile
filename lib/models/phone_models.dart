@@ -54,6 +54,8 @@ class CallRecord {
     this.ownNumber,
     this.transferSource,
     this.transferReason,
+    this.riskLevel,
+    this.riskTag,
     this.endReason,
   });
 
@@ -67,6 +69,8 @@ class CallRecord {
   final String? ownNumber;
   final String? transferSource;
   final String? transferReason;
+  final String? riskLevel;
+  final String? riskTag;
   final String? endReason;
 
   Map<String, Object?> toJson() => {
@@ -82,6 +86,8 @@ class CallRecord {
           'transfer_source': transferSource,
         if (transferReason != null && transferReason!.isNotEmpty)
           'transfer_reason': transferReason,
+        if (riskLevel != null && riskLevel!.isNotEmpty) 'risk_level': riskLevel,
+        if (riskTag != null && riskTag!.isNotEmpty) 'risk_tag': riskTag,
         if (endReason != null && endReason!.isNotEmpty) 'end_reason': endReason,
       };
 
@@ -110,6 +116,8 @@ class CallRecord {
       ownNumber: _optionalString(map['own_number']),
       transferSource: _optionalString(map['transfer_source']),
       transferReason: _optionalString(map['transfer_reason']),
+      riskLevel: _optionalString(map['risk_level']),
+      riskTag: _optionalString(map['risk_tag']),
       endReason: _optionalString(map['end_reason']),
     );
   }
@@ -167,4 +175,32 @@ class CallSession {
 String? _optionalString(Object? value) {
   final text = value?.toString().trim() ?? '';
   return text.isEmpty ? null : text;
+}
+
+String riskLevelLabel(String? raw) {
+  return switch (raw?.trim().toLowerCase()) {
+    'high_risk' => '高危预警',
+    'suspect' => '疑似骚扰',
+    'warn' => '风险提醒',
+    _ => '',
+  };
+}
+
+String riskTagLabel(String? raw) {
+  final clean = raw?.trim() ?? '';
+  return switch (clean) {
+    '' => '',
+    'unknown_caller' => '陌生来电',
+    'anonymous_caller' => '匿名来电',
+    'carrier_spam' => '运营商标记',
+    'ai_screen_fallback' => '筛号降级',
+    'spam_marketing' => '营销推销',
+    'spam_detected' => '骚扰推销',
+    'robocall' => '机械群呼',
+    'fraud_suspected' => '疑似诈骗',
+    'silent_probe' => '响一声试探',
+    'pool_sweep' => '扫号来电',
+    'burst_flood' => '高频轰炸',
+    _ => clean,
+  };
 }

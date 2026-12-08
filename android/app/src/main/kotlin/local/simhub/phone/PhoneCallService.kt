@@ -62,6 +62,8 @@ class PhoneCallService : Service() {
         private const val EXTRA_OWN_NUMBER = "own_number"
         private const val EXTRA_TRANSFER_SOURCE = "transfer_source"
         private const val EXTRA_TRANSFER_REASON = "transfer_reason"
+        private const val EXTRA_RISK_LEVEL = "risk_level"
+        private const val EXTRA_RISK_TAG = "risk_tag"
 
         fun startCore(context: Context) {
             start(
@@ -77,6 +79,8 @@ class PhoneCallService : Service() {
             ownNumber: String = "",
             transferSource: String = "",
             transferReason: String = "",
+            riskLevel: String = "",
+            riskTag: String = "",
         ) {
             start(
                 context,
@@ -86,7 +90,9 @@ class PhoneCallService : Service() {
                     .putExtra(EXTRA_PEER, peer)
                     .putExtra(EXTRA_OWN_NUMBER, ownNumber)
                     .putExtra(EXTRA_TRANSFER_SOURCE, transferSource)
-                    .putExtra(EXTRA_TRANSFER_REASON, transferReason),
+                    .putExtra(EXTRA_TRANSFER_REASON, transferReason)
+                    .putExtra(EXTRA_RISK_LEVEL, riskLevel)
+                    .putExtra(EXTRA_RISK_TAG, riskTag),
             )
         }
 
@@ -133,6 +139,8 @@ class PhoneCallService : Service() {
                         val ownNumber = call["own_number"]?.toString().orEmpty()
                         val transferSource = call["transfer_source"]?.toString().orEmpty()
                         val transferReason = call["transfer_reason"]?.toString().orEmpty()
+                        val riskLevel = call["risk_level"]?.toString().orEmpty()
+                        val riskTag = call["risk_tag"]?.toString().orEmpty()
                         when (call["phase"]?.toString()) {
                             "incoming" -> {
                                 IncomingRingController.startRinging(context, callId)
@@ -140,7 +148,7 @@ class PhoneCallService : Service() {
                                     PhoneRuntime.telecomCallId = callId
                                     SimHubConnectionService.reportIncoming(context, callId, peer)
                                 }
-                                incoming(context, callId, peer, ownNumber, transferSource, transferReason)
+                                incoming(context, callId, peer, ownNumber, transferSource, transferReason, riskLevel, riskTag)
                             }
                             "active" -> {
                                 IncomingRingController.stopRinging(context)
@@ -193,6 +201,8 @@ class PhoneCallService : Service() {
             val ownNumber = call["own_number"]?.toString()?.trim().orEmpty()
             val transferSource = call["transfer_source"]?.toString()?.trim().orEmpty()
             val transferReason = call["transfer_reason"]?.toString()?.trim().orEmpty()
+            val riskLevel = call["risk_level"]?.toString()?.trim().orEmpty()
+            val riskTag = call["risk_tag"]?.toString()?.trim().orEmpty()
             val endReason = when {
                 outcome == "cancelled" && direction == "incoming" && completedElsewhere ->
                     "已在其他设备接听"
@@ -212,6 +222,8 @@ class PhoneCallService : Service() {
                 if (ownNumber.isNotEmpty()) put("own_number", ownNumber)
                 if (transferSource.isNotEmpty()) put("transfer_source", transferSource)
                 if (transferReason.isNotEmpty()) put("transfer_reason", transferReason)
+                if (riskLevel.isNotEmpty()) put("risk_level", riskLevel)
+                if (riskTag.isNotEmpty()) put("risk_tag", riskTag)
                 if (endReason.isNotEmpty()) put("end_reason", endReason)
             }
             val prefs = context.getSharedPreferences("simhub_phone", Context.MODE_PRIVATE)
@@ -478,13 +490,15 @@ class PhoneCallService : Service() {
                 val ownNumber = intent.getStringExtra(EXTRA_OWN_NUMBER).orEmpty()
                 val transferSource = intent.getStringExtra(EXTRA_TRANSFER_SOURCE).orEmpty()
                 val transferReason = intent.getStringExtra(EXTRA_TRANSFER_REASON).orEmpty()
+                val riskLevel = intent.getStringExtra(EXTRA_RISK_LEVEL).orEmpty()
+                val riskTag = intent.getStringExtra(EXTRA_RISK_TAG).orEmpty()
                 IncomingRingController.startRinging(applicationContext, callId)
                 acquireRingWakeLock()
                 manager.cancel(NOTIFICATION_READY)
                 manager.cancel(NOTIFICATION_ACTIVE)
                 showForeground(
                     NOTIFICATION_INCOMING,
-                    incomingNotification(callId, peer, ownNumber, transferSource, transferReason),
+                    incomingNotification(callId, peer, ownNumber, transferSource, transferReason, riskLevel, riskTag),
                 )
                 return START_STICKY
             }
@@ -557,13 +571,15 @@ class PhoneCallService : Service() {
         val ownNumber = call["own_number"]?.toString().orEmpty()
         val transferSource = call["transfer_source"]?.toString().orEmpty()
         val transferReason = call["transfer_reason"]?.toString().orEmpty()
+        val riskLevel = call["risk_level"]?.toString().orEmpty()
+        val riskTag = call["risk_tag"]?.toString().orEmpty()
         when (call["phase"]?.toString()) {
             "incoming" -> if (callId != null) {
                 manager.cancel(NOTIFICATION_READY)
                 manager.cancel(NOTIFICATION_ACTIVE)
                 showForeground(
                     NOTIFICATION_INCOMING,
-                    incomingNotification(callId, peer, ownNumber, transferSource, transferReason),
+                    incomingNotification(callId, peer, ownNumber, transferSource, transferReason, riskLevel, riskTag),
                 )
             } else {
                 IncomingRingController.stopRinging(applicationContext)
@@ -857,17 +873,26 @@ class PhoneCallService : Service() {
         ownNumber: String,
         transferSource: String,
         transferReason: String = "",
+        riskLevel: String = "",
+        riskTag: String = "",
     ): Notification {
         val caller = peer.ifBlank { "未知号码" }
         val isAi = transferSource.equals("ai", ignoreCase = true) ||
             transferSource.startsWith("ai", ignoreCase = true)
-        val title = if (isAi) {
+        val riskPrefix = when (riskLevel.lowercase()) {
+            "high_risk" -> "[高危预警] "
+            "warn", "suspect" -> "[疑似骚扰] "
+            else -> ""
+        }
+        val baseTitle = if (isAi) {
             "AI 转人工来电 · $caller"
         } else {
             "来电 · $caller"
         }
+        val title = "$riskPrefix$baseTitle"
         val textParts = mutableListOf<String>()
         if (ownNumber.isNotBlank()) textParts.add("打给本机号码：$ownNumber")
+        if (riskPrefix.isNotEmpty() && riskTag.isNotBlank()) textParts.add("风险标记：$riskTag")
         if (isAi && transferReason.isNotBlank()) textParts.add("转接原因：$transferReason")
         val text = if (textParts.isNotEmpty()) textParts.joinToString(" · ") else "点击接听或拒接"
         val incomingPending = openIncomingIntent(callId)

@@ -50,6 +50,8 @@ void main() {
       lineId: 'line-a',
       transferSource: 'ai',
       transferReason: '客户申请人工售后',
+      riskLevel: 'high_risk',
+      riskTag: 'fraud_suspected',
       gatewayCallId: 'gw-12345',
     );
 
@@ -60,6 +62,8 @@ void main() {
     expect(restored.lineId, 'line-a');
     expect(restored.transferSource, 'ai');
     expect(restored.transferReason, '客户申请人工售后');
+    expect(restored.riskLevel, 'high_risk');
+    expect(restored.riskTag, 'fraud_suspected');
     expect(restored.gatewayCallId, 'gw-12345');
   });
 
@@ -75,6 +79,8 @@ void main() {
       ownNumber: '+15550001001',
       transferSource: 'ai',
       transferReason: '客户申请人工售后',
+      riskLevel: 'warn',
+      riskTag: 'unknown_caller',
     );
 
     final restored = CallRecord.fromJson(original.toJson());
@@ -85,6 +91,8 @@ void main() {
     expect(restored.ownNumber, '+15550001001');
     expect(restored.transferSource, 'ai');
     expect(restored.transferReason, '客户申请人工售后');
+    expect(restored.riskLevel, 'warn');
+    expect(restored.riskTag, 'unknown_caller');
   });
 
   test('CoreAccountState.fromMap maps registration to PhoneLine status', () {

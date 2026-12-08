@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -42,12 +43,19 @@ internal object BackgroundReadinessHelper {
             true
         }
 
+        val microphoneGranted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val audioManager = context.getSystemService(AudioManager::class.java)
+        val microphoneMuted = audioManager?.isMicrophoneMute == true
+
         return mapOf(
             "supported" to true,
             "notifications_enabled" to notificationsEnabled,
             "full_screen_intent_allowed" to fullScreenAllowed,
             "ignoring_battery_optimizations" to batteryIgnored,
             "incoming_channel_ready" to channelReady,
+            "microphone_granted" to microphoneGranted,
+            "microphone_muted" to microphoneMuted,
             "manufacturer" to Build.MANUFACTURER.orEmpty().lowercase(),
         )
     }
@@ -96,6 +104,20 @@ internal object BackgroundReadinessHelper {
             }
             "app_details" -> {
                 intents.add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri))
+            }
+            "microphone" -> {
+                intents.add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri))
+            }
+            "unmute_microphone" -> {
+                val audioManager = context.getSystemService(AudioManager::class.java)
+                if (audioManager != null) {
+                    runCatching { audioManager.isMicrophoneMute = false }
+                    if (!audioManager.isMicrophoneMute) return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    intents.add(Intent(Settings.ACTION_PRIVACY_SETTINGS))
+                }
+                intents.add(Intent(Settings.ACTION_SOUND_SETTINGS))
             }
             "sound" -> {
                 intents.add(Intent(Settings.ACTION_SOUND_SETTINGS))

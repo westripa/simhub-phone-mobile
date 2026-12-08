@@ -103,8 +103,14 @@ class _HistoryPageState extends State<HistoryPage> {
                             ? 'AI转人工（${record.transferReason!.trim()}）'
                             : 'AI转人工')
                         : '';
+                    final rLevel = riskLevelLabel(record.riskLevel);
+                    final rTag = riskTagLabel(record.riskTag);
+                    final riskSummary = rLevel.isNotEmpty
+                        ? (rTag.isNotEmpty ? '$rLevel（$rTag）' : rLevel)
+                        : '';
                     final metaParts = <String>[
                       if (lineSummary.isNotEmpty) lineSummary,
+                      if (riskSummary.isNotEmpty) riskSummary,
                       if (aiTag.isNotEmpty) aiTag,
                       outcomeLabelFor(record.outcome, record.direction),
                       formatHistoryTime(record.startedAt),

@@ -140,6 +140,18 @@ class PhoneController extends ChangeNotifier {
 
   bool get needsBinding => !demoMode && accounts.isEmpty;
 
+  bool get microphoneMissing =>
+      !demoMode &&
+      backgroundReadiness?.supported == true &&
+      !(backgroundReadiness?.microphoneGranted ?? true);
+
+  bool get systemMicrophoneMuted =>
+      !demoMode &&
+      backgroundReadiness?.supported == true &&
+      (backgroundReadiness?.microphoneMuted ?? false);
+
+  bool get hasMicrophoneWarning => microphoneMissing || systemMicrophoneMuted;
+
   PhoneLine get selectedLine {
     if (demoMode) return _demoLine;
     if (accounts.isEmpty) return _unboundLine;
@@ -360,6 +372,7 @@ class PhoneController extends ChangeNotifier {
   Future<void> openBackgroundSetting(String target) async {
     try {
       await _core.openBackgroundSetting(target);
+      await refreshBackgroundReadiness();
     } catch (_) {
       // Ignore if setting screen is unavailable on this device.
     }
@@ -659,6 +672,7 @@ class PhoneController extends ChangeNotifier {
 
   Future<void> dial() async {
     if (!canDial) return;
+    unawaited(refreshBackgroundReadiness());
     final target = number.trim();
     number = '';
     callNotice = null;
@@ -681,7 +695,11 @@ class PhoneController extends ChangeNotifier {
     }
   }
 
-  void simulateIncoming({bool aiTransfer = false}) {
+  void simulateIncoming({
+    bool aiTransfer = false,
+    String? riskLevel,
+    String? riskTag,
+  }) {
     final core = _activeCore;
     if (core is FakePhoneCore) {
       core.simulateIncoming(
@@ -689,6 +707,8 @@ class PhoneController extends ChangeNotifier {
         ownNumber: demoMode ? '本地演示分机' : selectedLine.number,
         transferSource: aiTransfer ? 'ai' : null,
         transferReason: aiTransfer ? '客户申请人工售后' : null,
+        riskLevel: riskLevel,
+        riskTag: riskTag,
       );
     }
   }
@@ -701,6 +721,7 @@ class PhoneController extends ChangeNotifier {
   Future<void> answer() async {
     final current = call;
     if (current == null || !current.isIncoming) return;
+    unawaited(refreshBackgroundReadiness());
     unawaited(_core.triggerHaptic('action').catchError((_) {}));
     await _activeCore.answer(current.id);
   }
@@ -839,6 +860,7 @@ class PhoneController extends ChangeNotifier {
     }
     if (previous == null && next != null) {
       unawaited(refreshAudioRoutes());
+      unawaited(refreshBackgroundReadiness());
     }
     if (previous != null && next == null) {
       unawaited(_core.triggerHaptic('call_ended').catchError((_) {}));
@@ -877,6 +899,8 @@ class PhoneController extends ChangeNotifier {
         ownNumber: finished.ownNumber.trim().isEmpty ? null : finished.ownNumber,
         transferSource: finished.transferSource,
         transferReason: finished.transferReason,
+        riskLevel: finished.riskLevel,
+        riskTag: finished.riskTag,
         endReason: summary.recordReason ?? summary.noticeMessage,
       ),
     );

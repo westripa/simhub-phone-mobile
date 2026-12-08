@@ -292,6 +292,8 @@ class CoreCall {
     this.lineId,
     this.transferSource,
     this.transferReason,
+    this.riskLevel,
+    this.riskTag,
     this.gatewayCallId,
   });
 
@@ -310,6 +312,8 @@ class CoreCall {
   final String? lineId;
   final String? transferSource;
   final String? transferReason;
+  final String? riskLevel;
+  final String? riskTag;
   final String? gatewayCallId;
 
   bool get isIncoming => direction == CallDirection.incoming;
@@ -331,6 +335,8 @@ class CoreCall {
     String? lineId,
     String? transferSource,
     String? transferReason,
+    String? riskLevel,
+    String? riskTag,
     String? gatewayCallId,
   }) {
     return CoreCall(
@@ -349,6 +355,8 @@ class CoreCall {
       lineId: lineId ?? this.lineId,
       transferSource: transferSource ?? this.transferSource,
       transferReason: transferReason ?? this.transferReason,
+      riskLevel: riskLevel ?? this.riskLevel,
+      riskTag: riskTag ?? this.riskTag,
       gatewayCallId: gatewayCallId ?? this.gatewayCallId,
     );
   }
@@ -371,6 +379,8 @@ class CoreCall {
           'transfer_source': transferSource,
         if (transferReason != null && transferReason!.isNotEmpty)
           'transfer_reason': transferReason,
+        if (riskLevel != null && riskLevel!.isNotEmpty) 'risk_level': riskLevel,
+        if (riskTag != null && riskTag!.isNotEmpty) 'risk_tag': riskTag,
         if (gatewayCallId != null && gatewayCallId!.isNotEmpty)
           'gateway_call_id': gatewayCallId,
       };
@@ -404,6 +414,8 @@ class CoreCall {
       lineId: _optString(map['line_id']),
       transferSource: _optString(map['transfer_source']),
       transferReason: _optString(map['transfer_reason']),
+      riskLevel: _optString(map['risk_level']),
+      riskTag: _optString(map['risk_tag']),
       gatewayCallId: _optString(map['gateway_call_id']),
     );
   }
@@ -435,6 +447,8 @@ class BackgroundReadiness {
     required this.fullScreenIntentAllowed,
     required this.ignoringBatteryOptimizations,
     required this.incomingChannelReady,
+    this.microphoneGranted = true,
+    this.microphoneMuted = false,
     this.manufacturer = '',
   });
 
@@ -443,14 +457,21 @@ class BackgroundReadiness {
   final bool fullScreenIntentAllowed;
   final bool ignoringBatteryOptimizations;
   final bool incomingChannelReady;
+  final bool microphoneGranted;
+  final bool microphoneMuted;
   final String manufacturer;
+
+  bool get microphoneReady =>
+      !supported || (microphoneGranted && !microphoneMuted);
 
   bool get allReady =>
       !supported ||
       (notificationsEnabled &&
           fullScreenIntentAllowed &&
           ignoringBatteryOptimizations &&
-          incomingChannelReady);
+          incomingChannelReady &&
+          microphoneGranted &&
+          !microphoneMuted);
 
   bool get needsOemPermissionHint {
     final m = manufacturer.trim().toLowerCase();
@@ -476,6 +497,8 @@ class BackgroundReadiness {
         ignoringBatteryOptimizations:
             map['ignoring_battery_optimizations'] != false,
         incomingChannelReady: map['incoming_channel_ready'] != false,
+        microphoneGranted: map['microphone_granted'] != false,
+        microphoneMuted: map['microphone_muted'] == true,
         manufacturer: '${map['manufacturer'] ?? ''}'.trim().toLowerCase(),
       );
 }

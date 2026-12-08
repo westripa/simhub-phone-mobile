@@ -4,6 +4,7 @@ import '../models/phone_models.dart';
 import '../state/phone_controller.dart';
 import '../utils/format.dart';
 import '../widgets/line_picker.dart';
+import '../widgets/readiness_dialog.dart';
 import 'provisioning_sheet.dart';
 
 const _keys = <(String, String)>[
@@ -108,6 +109,34 @@ class DialerPage extends StatelessWidget {
                     child: const Text('扫码绑真号'),
                   ),
                 ],
+              ),
+            ),
+          ],
+          if (controller.hasMicrophoneWarning) ...[
+            const SizedBox(height: 10),
+            _MicrophoneWarningCard(
+              missingPermission: controller.microphoneMissing,
+              onFix: () => controller.openBackgroundSetting(
+                controller.microphoneMissing
+                    ? 'microphone'
+                    : 'unmute_microphone',
+              ),
+            ),
+          ] else if (!controller.demoMode &&
+              controller.backgroundReadiness?.supported == true) ...[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: ActionChip(
+                avatar: Icon(
+                  Icons.mic_none_rounded,
+                  size: 16,
+                  color: Colors.green.shade700,
+                ),
+                label: const Text('麦克风已开启', style: TextStyle(fontSize: 12)),
+                visualDensity: VisualDensity.compact,
+                onPressed: () =>
+                    showBackgroundReadinessDialog(context, controller: controller),
               ),
             ),
           ],
@@ -525,6 +554,70 @@ class _CallNoticeCard extends StatelessWidget {
             icon: Icon(Icons.close, size: 18, color: foregroundColor),
             padding: const EdgeInsets.all(4),
             constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MicrophoneWarningCard extends StatelessWidget {
+  const _MicrophoneWarningCard({
+    required this.missingPermission,
+    required this.onFix,
+  });
+
+  final bool missingPermission;
+  final VoidCallback onFix;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+      decoration: BoxDecoration(
+        color: colors.errorContainer.withValues(alpha: 0.48),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: colors.error.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.mic_off_rounded, size: 20, color: colors.error),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  missingPermission
+                      ? '麦克风未开启，对方将听不到你说话'
+                      : '系统麦克风已静音，对方将听不到声音',
+                  style: textTheme.labelLarge?.copyWith(
+                    color: colors.error,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  missingPermission
+                      ? '请先开启麦克风权限再拨打或接听电话'
+                      : '请解除系统麦克风静音或在系统控制中心打开麦克风开关',
+                  style: textTheme.bodySmall?.copyWith(
+                    color: colors.onErrorContainer,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          FilledButton.tonal(
+            onPressed: onFix,
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+            ),
+            child: Text(missingPermission ? '去开启' : '解除静音'),
           ),
         ],
       ),

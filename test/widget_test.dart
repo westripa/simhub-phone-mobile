@@ -397,6 +397,79 @@ void main() {
       expect(find.text('蓝牙'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'Dialer and ActiveCallPage show microphone status, warning, and 1-tap fix action',
+    (tester) async {
+      _setPhoneViewport(tester);
+      final core = _WidgetReadinessFakeCore(
+        const BackgroundReadiness(
+          supported: true,
+          notificationsEnabled: true,
+          fullScreenIntentAllowed: true,
+          ignoringBatteryOptimizations: true,
+          incomingChannelReady: true,
+          microphoneGranted: false,
+          microphoneMuted: false,
+        ),
+        initialAccounts: const [
+          SipAccountConfig(
+            username: 'd_u1',
+            phoneNumber: '+15550000187',
+            domain: 'webrtc.local',
+            registrarUri: 'sip:webrtc.local:5061;transport=tls',
+            password: 'pw',
+          ),
+        ],
+      );
+      final controller = PhoneController(core: core, history: []);
+      addTearDown(controller.dispose);
+      await controller.start();
+
+      // Dialer warns when microphone permission is missing and opens microphone setting on tap.
+      await tester.pumpWidget(
+        MaterialApp(home: Scaffold(body: DialerPage(controller: controller))),
+      );
+      await tester.pump();
+      expect(find.text('麦克风未开启，对方将听不到你说话'), findsOneWidget);
+      await tester.tap(find.text('去开启'));
+      await tester.pump();
+      expect(core.openedTargets, ['microphone']);
+
+      // When granted & unmuted, dialer shows '麦克风已开启'.
+      core.readiness = const BackgroundReadiness(
+        supported: true,
+        notificationsEnabled: true,
+        fullScreenIntentAllowed: true,
+        ignoringBatteryOptimizations: true,
+        incomingChannelReady: true,
+        microphoneGranted: true,
+        microphoneMuted: false,
+      );
+      await controller.refreshBackgroundReadiness();
+      await tester.pump();
+      expect(find.text('麦克风已开启'), findsOneWidget);
+
+      // During an active call, muted mic shows live alert with 1-tap unmute.
+      controller.setNumber('10086');
+      await controller.dial();
+      core.simulateConnected();
+      await tester.pump();
+      await tester.pumpWidget(
+        MaterialApp(home: ActiveCallPage(controller: controller)),
+      );
+      await tester.pump();
+      expect(find.text('麦克风已开启'), findsOneWidget);
+
+      await controller.toggleMute();
+      await tester.pump();
+      expect(find.text('麦克风已静音'), findsOneWidget);
+      expect(find.text('通话已静音，对方听不到你说话'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, '取消静音'));
+      await tester.pump();
+      expect(controller.call?.muted, isFalse);
+    },
+  );
 }
 
 class _StreamingBatchFakeCore extends FakePhoneCore {

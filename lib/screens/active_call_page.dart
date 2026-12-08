@@ -72,8 +72,28 @@ class _ActiveCallPageState extends State<ActiveCallPage> {
                                 'AI 转人工${call.transferReason != null ? ' · ${call.transferReason}' : ''}',
                             color: colors.tertiary,
                           ),
+                        if (call.riskLevel != null &&
+                            riskLevelLabel(call.riskLevel).isNotEmpty)
+                          _Pill(
+                            label:
+                                '${riskLevelLabel(call.riskLevel)}${riskTagLabel(call.riskTag).isNotEmpty ? ' · ${riskTagLabel(call.riskTag)}' : ''}',
+                            color: call.riskLevel == 'high_risk'
+                                ? colors.error
+                                : colors.tertiary,
+                          ),
                         if (call.held && active)
                           _Pill(label: '通话已保持', color: colors.tertiary),
+                        if (controller.microphoneMissing)
+                          _Pill(label: '麦克风未授权', color: colors.error)
+                        else if (controller.systemMicrophoneMuted)
+                          _Pill(label: '系统麦克风已静音', color: colors.error)
+                        else if (call.muted)
+                          _Pill(label: '麦克风已静音', color: colors.error)
+                        else if (active && !controller.demoMode)
+                          _Pill(
+                            label: '麦克风已开启',
+                            color: Colors.green.shade700,
+                          ),
                       ],
                     ),
                   ),
@@ -238,6 +258,28 @@ class _ActiveCallPageState extends State<ActiveCallPage> {
                     ),
                   ],
                   const Spacer(),
+                  if (controller.microphoneMissing ||
+                      controller.systemMicrophoneMuted ||
+                      (active && call.muted)) ...[
+                    _CallMicrophoneAlert(
+                      title: controller.microphoneMissing
+                          ? '未开启麦克风权限，对方听不到你说话'
+                          : (controller.systemMicrophoneMuted
+                              ? '系统麦克风已静音，对方听不到你说话'
+                              : '通话已静音，对方听不到你说话'),
+                      actionLabel: controller.microphoneMissing
+                          ? '去开启'
+                          : (controller.systemMicrophoneMuted ? '解除静音' : '取消静音'),
+                      onAction: controller.microphoneMissing
+                          ? () => controller.openBackgroundSetting('microphone')
+                          : (controller.systemMicrophoneMuted
+                              ? () => controller.openBackgroundSetting(
+                                    'unmute_microphone',
+                                  )
+                              : controller.toggleMute),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
                   if (incomingPhase) ...[
                     TextButton.icon(
                       onPressed: controller.ringSilenced
@@ -546,4 +588,53 @@ Future<void> _showAudioRouteSheet(
       },
     ),
   );
+}
+
+class _CallMicrophoneAlert extends StatelessWidget {
+  const _CallMicrophoneAlert({
+    required this.title,
+    required this.actionLabel,
+    required this.onAction,
+  });
+
+  final String title;
+  final String actionLabel;
+  final VoidCallback onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: colors.errorContainer.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.error.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.mic_off_rounded, size: 18, color: colors.error),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              title,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: colors.onErrorContainer,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          FilledButton.tonal(
+            onPressed: onAction,
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+            ),
+            child: Text(actionLabel),
+          ),
+        ],
+      ),
+    );
+  }
 }

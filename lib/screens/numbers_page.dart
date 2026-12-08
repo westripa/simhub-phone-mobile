@@ -542,6 +542,10 @@ class _BackgroundReadinessCard extends StatelessWidget {
     }
 
     final actions = <({String target, String label})>[
+      if (!readiness.microphoneGranted)
+        (target: 'microphone', label: '开启麦克风权限'),
+      if (readiness.microphoneGranted && readiness.microphoneMuted)
+        (target: 'unmute_microphone', label: '解除系统麦克风静音'),
       if (!readiness.notificationsEnabled)
         (target: 'notifications', label: '开启通知权限'),
       if (!readiness.fullScreenIntentAllowed)
@@ -557,10 +561,14 @@ class _BackgroundReadinessCard extends StatelessWidget {
     final allSystemGranted = readiness.allReady;
     final title = allSystemGranted
         ? '锁屏与后台显示建议'
-        : '后台与锁屏来电提醒待完善';
+        : (!readiness.microphoneReady
+            ? '麦克风未就绪，通话对方将听不到声音'
+            : '后台与锁屏来电提醒待完善');
     final subtitle = allSystemGranted
         ? '基础权限已开启；国产系统请在应用权限中确认开启「锁屏显示」「后台弹出界面」与「自启动」。'
-        : '缺少以下系统授权可能导致退后台或锁屏时来电不响铃、不亮屏：';
+        : (!readiness.microphoneReady
+            ? '当前麦克风未授权或处于系统静音状态，请先开启麦克风并检查后台与锁屏来电权限：'
+            : '缺少以下系统授权可能导致退后台或锁屏时来电不响铃、不亮屏：');
 
     return Card(
       color: allSystemGranted
