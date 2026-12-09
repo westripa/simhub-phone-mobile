@@ -12,6 +12,7 @@ import 'package:phone/screens/dialer_page.dart';
 import 'package:phone/screens/home_shell.dart';
 import 'package:phone/screens/provisioning_sheet.dart';
 import 'package:phone/state/phone_controller.dart';
+import 'package:phone/widgets/update_sheet.dart';
 
 void _setPhoneViewport(WidgetTester tester) {
   tester.view.physicalSize = const Size(412, 915);
@@ -542,6 +543,34 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('开启麦克风与通话权限'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'ReleaseNotesMarkdown renders headings, bullets, bold and inline code without raw markers',
+    (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ReleaseNotesMarkdown(
+                markdown: '### 新增与优化\n'
+                    '- **SIP/TLS 保活**：每 20 秒发送 `OPTIONS` 探测并自动重连\n'
+                    '- 支持查看 [发布说明](https://example.invalid/releases)\n',
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('###'), findsNothing);
+      expect(find.textContaining('**'), findsNothing);
+      expect(find.textContaining('`'), findsNothing);
+      expect(find.textContaining('新增与优化', findRichText: true), findsOneWidget);
+      expect(find.textContaining('SIP/TLS 保活', findRichText: true), findsOneWidget);
+      expect(find.textContaining('OPTIONS', findRichText: true), findsOneWidget);
+      expect(find.textContaining('发布说明', findRichText: true), findsOneWidget);
     },
   );
 }

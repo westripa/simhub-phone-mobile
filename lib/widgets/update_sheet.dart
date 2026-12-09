@@ -110,11 +110,8 @@ class _UpdateSheetContent extends StatelessWidget {
                               ],
                             ),
                             if (release.notes.isNotEmpty) ...[
-                              const SizedBox(height: 8),
-                              Text(
-                                release.notes,
-                                style: Theme.of(context).textTheme.bodySmall,
-                              ),
+                              const SizedBox(height: 10),
+                              ReleaseNotesMarkdown(markdown: release.notes),
                             ],
                           ],
                         ),
@@ -208,5 +205,224 @@ class _UpdateSheetContent extends StatelessWidget {
         );
       },
     );
+  }
+}
+
+/// Lightweight, dependency-free Markdown renderer for CHANGELOG / Release notes.
+/// Supports headings (`#`..`####`), unordered/ordered lists, blockquotes, and
+/// inline `**bold**`, `__bold__`, `*italic*`, `` `code` ``, and `[label](url)`.
+class ReleaseNotesMarkdown extends StatelessWidget {
+  const ReleaseNotesMarkdown({
+    super.key,
+    required this.markdown,
+  });
+
+  final String markdown;
+
+  static final RegExp _headingRe = RegExp(r'^(#{1,4})\s+(.+)$');
+  static final RegExp _bulletRe = RegExp(r'^[-*•]\s+(.+)$');
+  static final RegExp _orderedRe = RegExp(r'^(\d+\.)\s+(.+)$');
+  static final RegExp _quoteRe = RegExp(r'^>\s?(.*)$');
+  static final RegExp _inlineRe = RegExp(
+    r'`([^`\n]+)`'
+    r'|\*\*([^*\n]+)\*\*'
+    r'|__([^_\n]+)__'
+    r'|\[([^\]\n]+)\]\(([^)\s]+)\)'
+    r'|\*([^*\n]+)\*',
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final baseStyle = (theme.textTheme.bodySmall ?? const TextStyle(fontSize: 13))
+        .copyWith(height: 1.48, color: colors.onSurfaceVariant);
+
+    final lines = markdown.replaceAll('\r\n', '\n').split('\n');
+    final blocks = <Widget>[];
+
+    for (final rawLine in lines) {
+      final line = rawLine.trim();
+      if (line.isEmpty) continue;
+
+      final headingMatch = _headingRe.firstMatch(line);
+      if (headingMatch != null) {
+        final level = headingMatch.group(1)!.length;
+        final title = headingMatch.group(2)!.trim();
+        blocks.add(
+          Padding(
+            padding: EdgeInsets.only(top: blocks.isEmpty ? 0 : 10, bottom: 4),
+            child: Text.rich(
+              _buildInlineSpans(
+                title,
+                baseStyle.copyWith(
+                  fontSize: level <= 2 ? 14 : 13,
+                  fontWeight: FontWeight.w700,
+                  color: colors.onSurface,
+                ),
+                colors,
+              ),
+            ),
+          ),
+        );
+        continue;
+      }
+
+      final bulletMatch = _bulletRe.firstMatch(line);
+      if (bulletMatch != null) {
+        blocks.add(
+          Padding(
+            padding: const EdgeInsets.only(bottom: 5),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 1, right: 6),
+                  child: Text(
+                    '•',
+                    style: baseStyle.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: colors.primary,
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: Text.rich(
+                    _buildInlineSpans(bulletMatch.group(1)!.trim(), baseStyle, colors),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        continue;
+      }
+
+      final orderedMatch = _orderedRe.firstMatch(line);
+      if (orderedMatch != null) {
+        blocks.add(
+          Padding(
+            padding: const EdgeInsets.only(bottom: 5),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: Text(
+                    orderedMatch.group(1)!,
+                    style: baseStyle.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: colors.primary,
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: Text.rich(
+                    _buildInlineSpans(orderedMatch.group(2)!.trim(), baseStyle, colors),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        continue;
+      }
+
+      final quoteMatch = _quoteRe.firstMatch(line);
+      if (quoteMatch != null) {
+        blocks.add(
+          Container(
+            margin: const EdgeInsets.only(bottom: 6),
+            padding: const EdgeInsets.fromLTRB(10, 4, 6, 4),
+            decoration: BoxDecoration(
+              border: Border(
+                left: BorderSide(color: colors.primary.withValues(alpha: 0.6), width: 3),
+              ),
+            ),
+            child: Text.rich(
+              _buildInlineSpans(quoteMatch.group(1)!.trim(), baseStyle, colors),
+            ),
+          ),
+        );
+        continue;
+      }
+
+      blocks.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Text.rich(_buildInlineSpans(line, baseStyle, colors)),
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: blocks,
+    );
+  }
+
+  TextSpan _buildInlineSpans(
+    String text,
+    TextStyle baseStyle,
+    ColorScheme colors,
+  ) {
+    final spans = <InlineSpan>[];
+    var cursor = 0;
+    for (final match in _inlineRe.allMatches(text)) {
+      if (match.start > cursor) {
+        spans.add(TextSpan(text: text.substring(cursor, match.start)));
+      }
+      final code = match.group(1);
+      final boldStar = match.group(2);
+      final boldUnder = match.group(3);
+      final linkLabel = match.group(4);
+      final italic = match.group(6);
+
+      if (code != null) {
+        spans.add(
+          TextSpan(
+            text: ' $code ',
+            style: baseStyle.copyWith(
+              fontFamily: 'monospace',
+              fontSize: (baseStyle.fontSize ?? 13) - 0.5,
+              color: colors.onSurface,
+              backgroundColor: colors.surfaceContainerHighest.withValues(alpha: 0.75),
+            ),
+          ),
+        );
+      } else if (boldStar != null || boldUnder != null) {
+        spans.add(
+          TextSpan(
+            text: boldStar ?? boldUnder,
+            style: baseStyle.copyWith(
+              fontWeight: FontWeight.w700,
+              color: colors.onSurface,
+            ),
+          ),
+        );
+      } else if (linkLabel != null) {
+        spans.add(
+          TextSpan(
+            text: linkLabel,
+            style: baseStyle.copyWith(
+              color: colors.primary,
+              decoration: TextDecoration.underline,
+            ),
+          ),
+        );
+      } else if (italic != null) {
+        spans.add(
+          TextSpan(
+            text: italic,
+            style: baseStyle.copyWith(fontStyle: FontStyle.italic),
+          ),
+        );
+      }
+      cursor = match.end;
+    }
+    if (cursor < text.length) {
+      spans.add(TextSpan(text: text.substring(cursor)));
+    }
+    return TextSpan(style: baseStyle, children: spans);
   }
 }

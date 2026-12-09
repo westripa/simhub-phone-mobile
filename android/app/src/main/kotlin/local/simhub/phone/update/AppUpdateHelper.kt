@@ -178,12 +178,7 @@ object AppUpdateHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val summary = notes
-            .lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.isNotEmpty() }
-            ?.take(120)
-            ?: "点击查看更新内容并一键升级"
+        val (contentText, expandedText) = formatNotificationSummary(notes)
 
         val iconRes = context.applicationInfo.icon.takeIf { it != 0 }
             ?: android.R.drawable.stat_sys_download_done
@@ -197,8 +192,8 @@ object AppUpdateHelper {
         builder
             .setSmallIcon(iconRes)
             .setContentTitle("发现 SimHub Phone 新版本 v$cleanVersion")
-            .setContentText(summary)
-            .setStyle(Notification.BigTextStyle().bigText(summary))
+            .setContentText(contentText)
+            .setStyle(Notification.BigTextStyle().bigText(expandedText))
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_RECOMMENDATION)
@@ -372,6 +367,45 @@ object AppUpdateHelper {
         }
         return 0
     }
+
+    private fun formatNotificationSummary(notes: String): Pair<String, String> {
+        val fallback = "点击查看更新内容并一键升级"
+        val items = mutableListOf<String>()
+        val headings = mutableListOf<String>()
+        for (rawLine in notes.replace("\r\n", "\n").lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) continue
+            val isHeading = trimmed.startsWith("#")
+            val stripped = stripInlineMarkdown(
+                trimmed
+                    .replace(Regex("^#{1,6}\\s+"), "")
+                    .replace(Regex("^[-*•]\\s+"), "")
+                    .replace(Regex("^>\\s?"), ""),
+            )
+            if (stripped.isEmpty()) continue
+            if (isHeading) {
+                headings.add(stripped)
+            } else {
+                items.add(stripped)
+            }
+        }
+        if (items.isEmpty()) {
+            val single = headings.firstOrNull()?.take(120) ?: fallback
+            return single to single
+        }
+        val shortLine = items.first().take(100)
+        val expanded = items.take(4).joinToString("\n") { "• $it" }.take(400)
+        return shortLine to expanded
+    }
+
+    private fun stripInlineMarkdown(text: String): String =
+        text
+            .replace(Regex("""\[([^\]\n]+)\]\([^)\s]+\)"""), "$1")
+            .replace(Regex("""\*\*([^*\n]+)\*\*"""), "$1")
+            .replace(Regex("""__([^_\n]+)__"""), "$1")
+            .replace(Regex("""`([^`\n]+)`"""), "$1")
+            .replace(Regex("""\*([^*\n]+)\*"""), "$1")
+            .trim()
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
