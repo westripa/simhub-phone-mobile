@@ -588,6 +588,54 @@ void main() {
     expect(core.openedTargets, ['unmute_microphone']);
     expect(controller.hasMicrophoneWarning, isFalse);
   });
+
+  test('BackgroundReadiness dismissal suppresses enhancement-only auto-prompts but keeps critical prompts', () async {
+    final suppressedEnhancementOnly = BackgroundReadiness.fromMap({
+      'supported': true,
+      'notifications_enabled': true,
+      'full_screen_intent_allowed': false,
+      'ignoring_battery_optimizations': true,
+      'incoming_channel_ready': true,
+      'microphone_granted': true,
+      'microphone_muted': false,
+      'prompt_suppressed': true,
+    });
+    expect(suppressedEnhancementOnly.allReady, isFalse);
+    expect(suppressedEnhancementOnly.hasCriticalMissing, isFalse);
+    expect(suppressedEnhancementOnly.shouldAutoPrompt, isFalse);
+
+    final criticalMissingEvenWhenSuppressed = BackgroundReadiness.fromMap({
+      'supported': true,
+      'notifications_enabled': true,
+      'full_screen_intent_allowed': false,
+      'ignoring_battery_optimizations': true,
+      'incoming_channel_ready': true,
+      'microphone_granted': false,
+      'microphone_muted': false,
+      'prompt_suppressed': true,
+    });
+    expect(criticalMissingEvenWhenSuppressed.hasCriticalMissing, isTrue);
+    expect(criticalMissingEvenWhenSuppressed.shouldAutoPrompt, isTrue);
+
+    final core = _ReadinessFakePhoneCore(
+      readiness: const BackgroundReadiness(
+        supported: true,
+        notificationsEnabled: true,
+        fullScreenIntentAllowed: false,
+        ignoringBatteryOptimizations: true,
+        incomingChannelReady: true,
+      ),
+    );
+    final controller = PhoneController(core: core, history: []);
+    addTearDown(controller.dispose);
+    await controller.start();
+    expect(controller.backgroundReadiness?.shouldAutoPrompt, isTrue);
+
+    await controller.dismissBackgroundReadinessPrompt();
+    expect(core.dismissCalls, 1);
+    expect(controller.backgroundReadiness?.promptSuppressed, isTrue);
+    expect(controller.backgroundReadiness?.shouldAutoPrompt, isFalse);
+  });
 }
 
 class _ReadinessFakePhoneCore extends FakePhoneCore {
@@ -595,9 +643,29 @@ class _ReadinessFakePhoneCore extends FakePhoneCore {
 
   BackgroundReadiness? readiness;
   final List<String> openedTargets = [];
+  int dismissCalls = 0;
 
   @override
   Future<BackgroundReadiness?> getBackgroundReadiness() async => readiness;
+
+  @override
+  Future<BackgroundReadiness?> dismissBackgroundReadinessPrompt() async {
+    dismissCalls++;
+    final cur = readiness;
+    if (cur == null) return null;
+    readiness = BackgroundReadiness(
+      supported: cur.supported,
+      notificationsEnabled: cur.notificationsEnabled,
+      fullScreenIntentAllowed: cur.fullScreenIntentAllowed,
+      ignoringBatteryOptimizations: cur.ignoringBatteryOptimizations,
+      incomingChannelReady: cur.incomingChannelReady,
+      microphoneGranted: cur.microphoneGranted,
+      microphoneMuted: cur.microphoneMuted,
+      promptSuppressed: true,
+      manufacturer: cur.manufacturer,
+    );
+    return readiness;
+  }
 
   @override
   Future<void> openBackgroundSetting(String target) async {

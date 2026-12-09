@@ -449,6 +449,7 @@ class BackgroundReadiness {
     required this.incomingChannelReady,
     this.microphoneGranted = true,
     this.microphoneMuted = false,
+    this.promptSuppressed = false,
     this.manufacturer = '',
   });
 
@@ -459,6 +460,7 @@ class BackgroundReadiness {
   final bool incomingChannelReady;
   final bool microphoneGranted;
   final bool microphoneMuted;
+  final bool promptSuppressed;
   final String manufacturer;
 
   bool get microphoneReady =>
@@ -472,6 +474,12 @@ class BackgroundReadiness {
           incomingChannelReady &&
           microphoneGranted &&
           !microphoneMuted);
+
+  bool get hasCriticalMissing =>
+      supported && (!microphoneReady || !notificationsEnabled);
+
+  bool get shouldAutoPrompt =>
+      supported && !allReady && (hasCriticalMissing || !promptSuppressed);
 
   bool get needsOemPermissionHint {
     final m = manufacturer.trim().toLowerCase();
@@ -499,6 +507,7 @@ class BackgroundReadiness {
         incomingChannelReady: map['incoming_channel_ready'] != false,
         microphoneGranted: map['microphone_granted'] != false,
         microphoneMuted: map['microphone_muted'] == true,
+        promptSuppressed: map['prompt_suppressed'] == true,
         manufacturer: '${map['manufacturer'] ?? ''}'.trim().toLowerCase(),
       );
 }
@@ -555,6 +564,7 @@ abstract class PhoneCore {
     required String message,
   }) async {}
   Future<BackgroundReadiness?> getBackgroundReadiness() async => null;
+  Future<BackgroundReadiness?> dismissBackgroundReadinessPrompt() async => null;
   Future<void> openBackgroundSetting(String target) async {}
 
   Future<({PhoneSoundSettings settings, SoundEnvironment environment})>

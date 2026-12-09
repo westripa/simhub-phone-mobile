@@ -135,7 +135,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       return;
     }
     final readiness = controller.backgroundReadiness;
-    if (readiness == null || !readiness.supported || readiness.allReady) {
+    if (readiness == null || !readiness.shouldAutoPrompt) {
       return;
     }
     _readinessPromptDismissed = true;

@@ -12,6 +12,7 @@ import local.simhub.phone.audio.AudioRouteHelper
 import local.simhub.phone.audio.DialpadFeedbackHelper
 import local.simhub.phone.audio.IncomingRingController
 import local.simhub.phone.audio.SoundSettingsStore
+import local.simhub.phone.push.PushWakeupCoordinator
 import local.simhub.phone.update.AppUpdateHelper
 
 /**
@@ -196,6 +197,45 @@ class PhoneCoreBridge(
                 }
                 "getBackgroundReadiness" -> {
                     result.success(BackgroundReadinessHelper.readStatus(requireContext()))
+                }
+                "getPushStatus" -> {
+                    result.success(PushWakeupCoordinator.statusSnapshot(requireContext()))
+                }
+                "registerPushToken" -> {
+                    PushWakeupCoordinator.registerDeviceToken(
+                        context = requireContext(),
+                        gatewayBaseUrl = call.argument<String>("gateway_base_url").orEmpty(),
+                        bearerToken = call.argument<String>("bearer_token").orEmpty(),
+                        channel = call.argument<String>("channel").orEmpty(),
+                        token = call.argument<String>("token").orEmpty(),
+                        extension = call.argument<String>("extension").orEmpty(),
+                    ) { ok, err ->
+                        if (ok) {
+                            result.success(PushWakeupCoordinator.statusSnapshot(requireContext()))
+                        } else {
+                            result.error("push_register_failed", err ?: "register push token failed", null)
+                        }
+                    }
+                }
+                "unregisterPushToken" -> {
+                    PushWakeupCoordinator.unregisterDeviceToken(
+                        context = requireContext(),
+                        gatewayBaseUrl = call.argument<String>("gateway_base_url").orEmpty(),
+                        bearerToken = call.argument<String>("bearer_token").orEmpty(),
+                        channel = call.argument<String>("channel").orEmpty(),
+                        token = call.argument<String>("token").orEmpty(),
+                    ) { ok, err ->
+                        if (ok) {
+                            result.success(PushWakeupCoordinator.statusSnapshot(requireContext()))
+                        } else {
+                            result.error("push_unregister_failed", err ?: "unregister push token failed", null)
+                        }
+                    }
+                }
+                "dismissBackgroundReadinessPrompt" -> {
+                    val ctx = requireContext()
+                    BackgroundReadinessHelper.dismissPrompt(ctx)
+                    result.success(BackgroundReadinessHelper.readStatus(ctx))
                 }
                 "openBackgroundSetting" -> {
                     val target = call.argument<String>("target").orEmpty()

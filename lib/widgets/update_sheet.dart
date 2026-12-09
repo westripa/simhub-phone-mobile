@@ -138,7 +138,7 @@ class _UpdateSheetContent extends StatelessWidget {
                       title: Text(
                         status == AppUpdateStatus.checking
                             ? '正在检查新版本…'
-                            : '点击下方按钮检查 GitHub Releases 最新版本',
+                            : '点击下方按钮检查最新版本',
                       ),
                       subtitle: Text(_formatLastChecked(updater.lastCheckedAt)),
                       contentPadding: EdgeInsets.zero,

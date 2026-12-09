@@ -2,6 +2,7 @@ package local.simhub.phone
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import org.pjsip.pjsua2.Account
@@ -18,9 +19,13 @@ import org.pjsip.pjsua2.OnCallStateParam
 import org.pjsip.pjsua2.OnCallTsxStateParam
 import org.pjsip.pjsua2.OnIncomingCallParam
 import org.pjsip.pjsua2.OnRegStateParam
+import org.pjsip.pjsua2.OnSendRequestParam
+import org.pjsip.pjsua2.OnTransportStateParam
+import org.pjsip.pjsua2.SendRequestParam
 import org.pjsip.pjsua2.SipEvent
 import org.pjsip.pjsua2.SipHeader
 import org.pjsip.pjsua2.SipHeaderVector
+import org.pjsip.pjsua2.SipTxOption
 import org.pjsip.pjsua2.TlsConfig
 import org.pjsip.pjsua2.TransportConfig
 import org.pjsip.pjsua2.LogEntry
@@ -28,8 +33,10 @@ import org.pjsip.pjsua2.LogWriter
 import org.pjsip.pjsua2.pjmedia_srtp_use
 import org.pjsip.pjsua2.pjmedia_type
 import org.pjsip.pjsua2.pjsip_cred_data_type
+import org.pjsip.pjsua2.pjsip_event_id_e
 import org.pjsip.pjsua2.pjsip_inv_state
 import org.pjsip.pjsua2.pjsip_status_code
+import org.pjsip.pjsua2.pjsip_transport_state
 import org.pjsip.pjsua2.pjsip_transport_type_e
 import org.pjsip.pjsua2.pjsua_call_flag
 import org.pjsip.pjsua2.pjsua_call_media_status
@@ -64,6 +71,11 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         private const val MAX_LIVE_PJSIP_ACCOUNTS = PhoneAccountStore.MAX_LIVE_SIP_TRANSPORTS
         private const val REGISTER_WAVE_BATCH_SIZE = 4
         private const val REGISTER_WAVE_INTERVAL_MS = 60L
+        private const val KEEPALIVE_OPTIONS_USER_DATA = 0x5348_4B41L
+        private const val KEEPALIVE_PROBE_MIN_IDLE_MS = 10_000L
+        private const val KEEPALIVE_PROBE_TIMEOUT_MS = 12_000L
+        private const val FORCE_REFRESH_MIN_IDLE_MS = 15_000L
+        private const val TRANSPORT_RECONNECT_DEBOUNCE_MS = 350L
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -72,13 +84,29 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
     private var endpoint: Endpoint? = null
     private var endpointVerifyServer = true
     private var endpointNullAudio = false
+    @Volatile
+    private var shuttingDownEndpoint = false
 
     private val storedOrder = mutableListOf<StoredSipAccount>()
     private val managedAccounts = LinkedHashMap<String, ManagedAccount>()
     private val regStates = LinkedHashMap<String, String>()
     private val regReasons = LinkedHashMap<String, String?>()
     private val capacityBlockedAccountKeys = mutableSetOf<String>()
+    private val authRejectedSipKeys = LinkedHashSet<String>()
+    private val lastTransportActivityAtMs = HashMap<String, Long>()
+    private val keepAliveProbeSentAtMs = HashMap<String, Long>()
     private var regWaveGen = 0
+    @Volatile
+    private var pendingRegRefreshAfterCall = false
+    private var transportReconnectScheduled = false
+    private val transportReconnectRunnable = Runnable {
+        transportReconnectScheduled = false
+        recoverStreamAccounts(
+            sipKeys = registeredStreamSipKeys(),
+            reason = "transport_disconnected",
+            shutdownZombieTransport = false,
+        )
+    }
 
     private val callLock = Any()
     private var activeCall: PjsipCall? = null
@@ -151,9 +179,15 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
             group == null || managedAccounts[sipKey]?.signature != group.first().configSignature()
         }
         for (sipKey in keysToRemove) {
+            authRejectedSipKeys.remove(sipKey)
+            lastTransportActivityAtMs.remove(sipKey)
+            keepAliveProbeSentAtMs.remove(sipKey)
             val existing = managedAccounts.remove(sipKey) ?: continue
             destroyAccount(existing.account)
         }
+        authRejectedSipKeys.retainAll(enabledBySipKey.keys)
+        lastTransportActivityAtMs.keys.retainAll(enabledBySipKey.keys)
+        keepAliveProbeSentAtMs.keys.retainAll(enabledBySipKey.keys)
 
         // Clean stale per-UI-account states for deleted accounts.
         regStates.keys.retainAll(desiredByKey.keys)
@@ -189,7 +223,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
                         regStates[member.accountKey] = sharedState
                         regReasons[member.accountKey] = sharedReason
                     }
-                    if (registerNow && sharedState != "registered" && sharedState != "registering") {
+                    if (registerNow && sharedState != "registered" && sharedState != "registering" && !authRejectedSipKeys.contains(sipKey)) {
                         toRegisterKeys.add(sipKey)
                     }
                     continue
@@ -233,6 +267,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         main.removeCallbacks(retryRunnable)
         retryScheduled = false
         retryAttempt = 0
+        authRejectedSipKeys.clear()
         val enabledBySipKey = LinkedHashMap<String, MutableList<StoredSipAccount>>()
         for (acc in storedOrder) {
             if (acc.enabled && acc.hasCredential) {
@@ -288,6 +323,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         var changed = false
         val toRegisterKeys = mutableListOf<String>()
         for ((sipKey, group) in enabledBySipKey) {
+            if (authRejectedSipKeys.contains(sipKey)) continue
             val allActiveOrInFlight = group.all {
                 val s = regStates[it.accountKey]
                 s == "registered" || s == "registering"
@@ -316,6 +352,242 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         }
     }
 
+    fun keepAliveOrRefresh(forceRegister: Boolean = false) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { keepAliveOrRefresh(forceRegister) }
+            return
+        }
+        if (forceRegister) {
+            ensureRegistered(fromTimer = false)
+        } else if (!retryScheduled) {
+            ensureRegistered(fromTimer = true)
+        }
+        if (endpoint == null || shuttingDownEndpoint) return
+        if (synchronized(callLock) { activeCall != null }) return
+
+        val now = SystemClock.elapsedRealtime()
+        if (forceRegister) {
+            val staleKeys = registeredStreamSipKeys(minIdleMs = FORCE_REFRESH_MIN_IDLE_MS, nowMs = now)
+            if (staleKeys.isNotEmpty()) {
+                Log.i("PjsipCore", "proactively refreshing ${staleKeys.size} stream SIP account(s) after wake/resume")
+                for (sipKey in staleKeys) {
+                    keepAliveProbeSentAtMs.remove(sipKey)
+                }
+                scheduleRegisterWave(staleKeys)
+            }
+            return
+        }
+
+        val timedOutOrFailedKeys = mutableListOf<String>()
+        for (sipKey in registeredStreamSipKeys()) {
+            val managed = managedAccounts[sipKey] ?: continue
+            val inFlightSince = keepAliveProbeSentAtMs[sipKey]
+            if (inFlightSince != null) {
+                if ((now - inFlightSince) >= KEEPALIVE_PROBE_TIMEOUT_MS) {
+                    keepAliveProbeSentAtMs.remove(sipKey)
+                    Log.w("PjsipCore", "keepalive OPTIONS timed out account=${maskId(sipKey)}")
+                    timedOutOrFailedKeys.add(sipKey)
+                }
+                continue
+            }
+            val lastOk = lastTransportActivityAtMs[sipKey] ?: 0L
+            if (lastOk > 0L && (now - lastOk) < KEEPALIVE_PROBE_MIN_IDLE_MS) {
+                continue
+            }
+            val targetDomain = managed.stored.domain.trim()
+            if (targetDomain.isEmpty()) continue
+            keepAliveProbeSentAtMs[sipKey] = now
+            val sent = runCatching {
+                val txOpt = SipTxOption().apply {
+                    targetUri = "sip:$targetDomain"
+                }
+                val reqParam = SendRequestParam().apply {
+                    userData = KEEPALIVE_OPTIONS_USER_DATA
+                    method = "OPTIONS"
+                    txOption = txOpt
+                }
+                managed.account.sendRequest(reqParam)
+                true
+            }.getOrElse { err ->
+                keepAliveProbeSentAtMs.remove(sipKey)
+                Log.w("PjsipCore", "keepalive OPTIONS send failed account=${maskId(sipKey)}: ${err.message}")
+                false
+            }
+            if (!sent) {
+                timedOutOrFailedKeys.add(sipKey)
+            }
+        }
+        if (timedOutOrFailedKeys.isNotEmpty()) {
+            recoverStreamAccounts(
+                sipKeys = timedOutOrFailedKeys,
+                reason = "keepalive_send_failed",
+                shutdownZombieTransport = true,
+            )
+        }
+    }
+
+    /**
+     * Triggered by an incoming push wakeup (FCM or domestic vendor channel) to
+     * immediately re-establish SIP/TLS registration so server-side Park-and-Ring
+     * delivers the parked INVITE without waiting for periodic keepalive ticks.
+     */
+    fun onPushWakeup(targetExtension: String = "") {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { onPushWakeup(targetExtension) }
+            return
+        }
+        ensureRegistered(fromTimer = false)
+        if (endpoint == null || shuttingDownEndpoint) return
+        if (synchronized(callLock) { activeCall != null }) return
+
+        val cleanTarget = targetExtension.trim()
+        val now = SystemClock.elapsedRealtime()
+        val candidates = registeredStreamSipKeys().filter { sipKey ->
+            if (cleanTarget.isEmpty()) {
+                true
+            } else {
+                val managed = managedAccounts[sipKey]
+                managed != null && managed.stored.username == cleanTarget
+            }
+        }
+        if (candidates.isEmpty()) return
+        val anyStale = candidates.any { sipKey ->
+            val lastOk = lastTransportActivityAtMs[sipKey] ?: 0L
+            lastOk == 0L || (now - lastOk) >= KEEPALIVE_PROBE_MIN_IDLE_MS
+        }
+        recoverStreamAccounts(
+            sipKeys = candidates,
+            reason = "push_wakeup",
+            shutdownZombieTransport = anyStale,
+        )
+    }
+
+    internal fun onTransportState(type: String, state: Int, lastError: Int) {
+        if (!isStreamTransportType(type)) return
+        if (shuttingDownEndpoint || endpoint == null) return
+        if (state == pjsip_transport_state.PJSIP_TP_STATE_CONNECTED) {
+            if (synchronized(callLock) { activeCall != null }) {
+                pendingRegRefreshAfterCall = true
+            }
+            return
+        }
+        val closed = state == pjsip_transport_state.PJSIP_TP_STATE_DISCONNECTED ||
+            state == pjsip_transport_state.PJSIP_TP_STATE_SHUTDOWN ||
+            state == pjsip_transport_state.PJSIP_TP_STATE_DESTROY
+        if (!closed) return
+        Log.w("PjsipCore", "stream transport closed type=$type state=$state lastError=$lastError")
+        if (synchronized(callLock) { activeCall != null }) {
+            pendingRegRefreshAfterCall = true
+            return
+        }
+        main.post {
+            if (shuttingDownEndpoint || endpoint == null) return@post
+            if (registeredStreamSipKeys().isEmpty()) return@post
+            if (!transportReconnectScheduled) {
+                transportReconnectScheduled = true
+                main.postDelayed(transportReconnectRunnable, TRANSPORT_RECONNECT_DEBOUNCE_MS)
+            }
+        }
+    }
+
+    internal fun onSendRequest(sipKey: String, userData: Long, eventType: Int, statusCode: Int) {
+        if (userData != KEEPALIVE_OPTIONS_USER_DATA) return
+        main.post {
+            keepAliveProbeSentAtMs.remove(sipKey)
+            if (shuttingDownEndpoint || !managedAccounts.containsKey(sipKey)) return@post
+            val alive = eventType == pjsip_event_id_e.PJSIP_EVENT_RX_MSG &&
+                statusCode in 200..499 &&
+                statusCode != 408
+            if (alive) {
+                lastTransportActivityAtMs[sipKey] = SystemClock.elapsedRealtime()
+                return@post
+            }
+            Log.w(
+                "PjsipCore",
+                "keepalive OPTIONS failed account=${maskId(sipKey)} eventType=$eventType code=$statusCode",
+            )
+            if (synchronized(callLock) { activeCall != null }) {
+                pendingRegRefreshAfterCall = true
+                return@post
+            }
+            if (sipKey in registeredStreamSipKeys()) {
+                recoverStreamAccounts(
+                    sipKeys = listOf(sipKey),
+                    reason = "keepalive_failed",
+                    shutdownZombieTransport = true,
+                )
+            }
+        }
+    }
+
+    private fun isStreamTransportType(type: String): Boolean =
+        type.contains("TLS", ignoreCase = true) || type.contains("TCP", ignoreCase = true)
+
+    private fun isStreamAccount(acc: StoredSipAccount): Boolean {
+        val t = acc.transport.trim().lowercase()
+        return t == "tls" || t == "tcp"
+    }
+
+    private fun registeredStreamSipKeys(minIdleMs: Long = 0L, nowMs: Long = SystemClock.elapsedRealtime()): List<String> {
+        val result = mutableListOf<String>()
+        for ((sipKey, managed) in managedAccounts) {
+            if (!isStreamAccount(managed.stored)) continue
+            if (authRejectedSipKeys.contains(sipKey)) continue
+            val group = storedOrder.filter {
+                it.enabled && it.hasCredential && it.sipTransportKey() == sipKey
+            }
+            if (group.isEmpty() || !group.all { regStates[it.accountKey] == "registered" }) continue
+            if (minIdleMs > 0L) {
+                val lastOk = lastTransportActivityAtMs[sipKey] ?: 0L
+                if (lastOk > 0L && (nowMs - lastOk) < minIdleMs) continue
+            }
+            result.add(sipKey)
+        }
+        return result
+    }
+
+    private fun recoverStreamAccounts(
+        sipKeys: List<String>,
+        reason: String,
+        shutdownZombieTransport: Boolean,
+    ) {
+        val uniqueKeys = sipKeys.distinct().filter { managedAccounts.containsKey(it) && !authRejectedSipKeys.contains(it) }
+        if (uniqueKeys.isEmpty() || endpoint == null || shuttingDownEndpoint) return
+        if (synchronized(callLock) { activeCall != null }) {
+            pendingRegRefreshAfterCall = true
+            return
+        }
+        ensurePjThread("main")
+        Log.i("PjsipCore", "recovering ${uniqueKeys.size} stream SIP account(s) reason=$reason")
+        // Mark registering first so transport-shutdown callbacks do not re-trigger another reconnect wave.
+        for (sipKey in uniqueKeys) {
+            keepAliveProbeSentAtMs.remove(sipKey)
+            for (acc in storedOrder) {
+                if (acc.enabled && acc.hasCredential && acc.sipTransportKey() == sipKey) {
+                    regStates[acc.accountKey] = "registering"
+                    regReasons[acc.accountKey] = null
+                }
+            }
+        }
+        emitAccountsSnapshot()
+        emitAggregateRegistration()
+        if (shutdownZombieTransport) {
+            val ep = endpoint
+            if (ep != null) {
+                runCatching {
+                    val param = IpChangeParam().apply {
+                        restartListener = false
+                        shutdownTransport = true
+                    }
+                    ep.handleIpChange(param)
+                }.onFailure { err ->
+                    Log.w("PjsipCore", "handleIpChange(shutdownTransport) failed: ${err.message}")
+                }
+            }
+        }
+        scheduleRegisterWave(uniqueKeys)
+    }
+
     fun onNetworkChanged() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post { onNetworkChanged() }
@@ -330,11 +602,15 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         ensureRegistered()
     }
 
+    private fun isPermanentAuthFailure(code: Int): Boolean =
+        code == 401 || code == 403 || code == 407
+
     private fun hasRetryableUnregisteredAccounts(list: List<StoredSipAccount> = storedOrder): Boolean =
         list.any {
             it.enabled &&
                 it.hasCredential &&
                 !capacityBlockedAccountKeys.contains(it.accountKey) &&
+                !authRejectedSipKeys.contains(it.sipTransportKey()) &&
                 regStates[it.accountKey] != "registered"
         }
 
@@ -417,8 +693,14 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         ensurePjThread("main")
         regWaveGen++
         main.removeCallbacks(retryRunnable)
+        main.removeCallbacks(transportReconnectRunnable)
+        transportReconnectScheduled = false
+        pendingRegRefreshAfterCall = false
         retryScheduled = false
         retryAttempt = 0
+        authRejectedSipKeys.clear()
+        lastTransportActivityAtMs.clear()
+        keepAliveProbeSentAtMs.clear()
         for ((_, managed) in managedAccounts) {
             runCatching { managed.account.setRegistration(false) }
         }
@@ -584,6 +866,14 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         main.post {
             ensurePjThread("main")
             runCatching { call.delete() }
+            if (pendingRegRefreshAfterCall && !shuttingDownEndpoint && synchronized(callLock) { activeCall == null }) {
+                pendingRegRefreshAfterCall = false
+                val streamKeys = registeredStreamSipKeys()
+                if (streamKeys.isNotEmpty()) {
+                    Log.i("PjsipCore", "refreshing ${streamKeys.size} stream SIP account(s) after call transport change")
+                    scheduleRegisterWave(streamKeys)
+                }
+            }
         }
     }
 
@@ -679,6 +969,18 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         )
         main.post {
             if (!managedAccounts.containsKey(sipKey)) return@post
+            keepAliveProbeSentAtMs.remove(sipKey)
+            if (registered) {
+                authRejectedSipKeys.remove(sipKey)
+                lastTransportActivityAtMs[sipKey] = SystemClock.elapsedRealtime()
+            } else if (isPermanentAuthFailure(code)) {
+                if (authRejectedSipKeys.add(sipKey)) {
+                    Log.w(
+                        "PjsipCore",
+                        "permanent SIP auth rejection account=${maskId(sipKey)} code=$code; auto-retry paused",
+                    )
+                }
+            }
             val nextState = if (registered) "registered" else "failed"
             val nextReason = if (registered) {
                 null
@@ -914,20 +1216,31 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
     }
 
     private fun shutdownEndpointOnly() {
-        ensurePjThread("main")
-        regWaveGen++
-        main.removeCallbacks(retryRunnable)
-        retryScheduled = false
-        retryAttempt = 0
-        for ((_, managed) in managedAccounts) {
-            destroyAccount(managed.account)
-        }
-        managedAccounts.clear()
-        val ep = endpoint
-        endpoint = null
-        if (ep != null) {
-            runCatching { ep.libDestroy() }
-            runCatching { ep.delete() }
+        shuttingDownEndpoint = true
+        try {
+            ensurePjThread("main")
+            regWaveGen++
+            main.removeCallbacks(retryRunnable)
+            main.removeCallbacks(transportReconnectRunnable)
+            transportReconnectScheduled = false
+            pendingRegRefreshAfterCall = false
+            retryScheduled = false
+            retryAttempt = 0
+            authRejectedSipKeys.clear()
+            lastTransportActivityAtMs.clear()
+            keepAliveProbeSentAtMs.clear()
+            for ((_, managed) in managedAccounts) {
+                destroyAccount(managed.account)
+            }
+            managedAccounts.clear()
+            val ep = endpoint
+            endpoint = null
+            if (ep != null) {
+                runCatching { ep.libDestroy() }
+                runCatching { ep.delete() }
+            }
+        } finally {
+            shuttingDownEndpoint = false
         }
     }
 
@@ -962,7 +1275,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
 
     private fun ensureEndpoint(nullAudio: Boolean, allowSelfSignedTls: Boolean) {
         if (endpoint != null) return
-        val ep = Endpoint()
+        val ep = PjsipEndpoint(this)
         val epConfig = EpConfig()
         epConfig.uaConfig.userAgent = "SimHub Phone"
         // Disable PJSIP silence suppression so utterance onsets are never clipped and AI/VoLTE cloud VAD sees continuous frames.
@@ -1277,6 +1590,18 @@ private class FinalizerThreadProbe(private val onFinalize: () -> Unit) {
     }
 }
 
+private class PjsipEndpoint(
+    private val owner: PjsipCore,
+) : Endpoint() {
+    override fun onTransportState(prm: OnTransportStateParam) {
+        owner.onTransportState(
+            type = prm.type.orEmpty(),
+            state = prm.state,
+            lastError = prm.lastError,
+        )
+    }
+}
+
 private class PjsipAccount(
     private val owner: PjsipCore,
     private val accountKey: String,
@@ -1287,6 +1612,14 @@ private class PjsipAccount(
 
     override fun onIncomingCall(prm: OnIncomingCallParam) {
         owner.onIncomingCall(accountKey, prm)
+    }
+
+    override fun onSendRequest(prm: OnSendRequestParam) {
+        val userData = prm.userData
+        val tsxState = prm.e?.body?.tsxState
+        val eventType = tsxState?.type ?: pjsip_event_id_e.PJSIP_EVENT_UNKNOWN
+        val statusCode = tsxState?.tsx?.statusCode ?: 0
+        owner.onSendRequest(accountKey, userData, eventType, statusCode)
     }
 
     @Synchronized

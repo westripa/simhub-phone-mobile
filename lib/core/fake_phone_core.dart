@@ -416,6 +416,10 @@ class FakePhoneCore implements PhoneCore {
   Future<BackgroundReadiness?> getBackgroundReadiness() async => null;
 
   @override
+  Future<BackgroundReadiness?> dismissBackgroundReadinessPrompt() async =>
+      null;
+
+  @override
   Future<void> openBackgroundSetting(String target) async {}
 
   @override

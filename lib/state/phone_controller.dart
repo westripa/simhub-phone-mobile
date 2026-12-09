@@ -378,6 +378,33 @@ class PhoneController extends ChangeNotifier {
     }
   }
 
+  Future<void> dismissBackgroundReadinessPrompt() async {
+    final cur = backgroundReadiness;
+    if (cur != null) {
+      backgroundReadiness = BackgroundReadiness(
+        supported: cur.supported,
+        notificationsEnabled: cur.notificationsEnabled,
+        fullScreenIntentAllowed: cur.fullScreenIntentAllowed,
+        ignoringBatteryOptimizations: cur.ignoringBatteryOptimizations,
+        incomingChannelReady: cur.incomingChannelReady,
+        microphoneGranted: cur.microphoneGranted,
+        microphoneMuted: cur.microphoneMuted,
+        promptSuppressed: true,
+        manufacturer: cur.manufacturer,
+      );
+      notifyListeners();
+    }
+    try {
+      final status = await _core.dismissBackgroundReadinessPrompt();
+      if (status != null) {
+        backgroundReadiness = status;
+        notifyListeners();
+      }
+    } catch (_) {
+      // Ignore on unsupported platforms or when native core is absent.
+    }
+  }
+
   Future<void> setDemoMode(bool enabled) async {
     if (call != null) {
       throw StateError('通话进行中无法切换模式');

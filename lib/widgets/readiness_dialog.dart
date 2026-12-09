@@ -150,7 +150,10 @@ class _BackgroundReadinessSheet extends StatelessWidget {
                       children: [
                         Expanded(
                           child: OutlinedButton(
-                            onPressed: () => Navigator.of(context).pop(),
+                            onPressed: () {
+                              controller.dismissBackgroundReadinessPrompt();
+                              Navigator.of(context).pop();
+                            },
                             child: const Text('稍后提醒'),
                           ),
                         ),

@@ -57,6 +57,13 @@
             android:name=".PhoneCallService"
             android:exported="false"
             android:foregroundServiceType="phoneCall|microphone" />
+        <receiver
+            android:name=".push.PushWakeupReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="local.simhub.phone.ACTION_PUSH_WAKEUP" />
+            </intent-filter>
+        </receiver>
         <service
             android:name=".SimHubConnectionService"
             android:exported="true"

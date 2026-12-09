@@ -49,15 +49,17 @@ class PhoneCallService : Service() {
         private const val NOTIFICATION_READY = 1000
         private const val NOTIFICATION_INCOMING = 1001
         private const val NOTIFICATION_ACTIVE = 1002
-        private const val KEEP_ALIVE_INTERVAL_MS = 45_000L
+        private const val KEEP_ALIVE_INTERVAL_MS = 20_000L
         const val EXTRA_FROM_INCOMING_CALL = "from_incoming_call"
         private const val ACTION_START_CORE = "local.simhub.phone.START_CORE"
+        private const val ACTION_PUSH_WAKEUP = "local.simhub.phone.PUSH_WAKEUP"
         private const val ACTION_READY = "local.simhub.phone.READY"
         private const val ACTION_INCOMING = "local.simhub.phone.INCOMING"
         private const val ACTION_ACTIVE = "local.simhub.phone.ACTIVE"
         private const val ACTION_ANSWER = "local.simhub.phone.ANSWER"
         private const val ACTION_HANGUP = "local.simhub.phone.HANGUP"
         private const val EXTRA_CALL_ID = "call_id"
+        private const val EXTRA_EXTENSION = "extension"
         private const val EXTRA_PEER = "peer"
         private const val EXTRA_OWN_NUMBER = "own_number"
         private const val EXTRA_TRANSFER_SOURCE = "transfer_source"
@@ -69,6 +71,16 @@ class PhoneCallService : Service() {
             start(
                 context,
                 Intent(context, PhoneCallService::class.java).setAction(ACTION_START_CORE),
+            )
+        }
+
+        fun wakeupForIncomingCall(context: Context, callId: String, extension: String = "") {
+            start(
+                context,
+                Intent(context, PhoneCallService::class.java)
+                    .setAction(ACTION_PUSH_WAKEUP)
+                    .putExtra(EXTRA_CALL_ID, callId)
+                    .putExtra(EXTRA_EXTENSION, extension),
             )
         }
 
@@ -369,7 +381,7 @@ class PhoneCallService : Service() {
     private val keepAliveRunnable = object : Runnable {
         override fun run() {
             if (hasEnabledAccounts()) {
-                PhoneRuntime.core?.ensureRegistered()
+                PhoneRuntime.core?.keepAliveOrRefresh(forceRegister = false)
             }
             AppUpdateHelper.maybeCheckInBackground(this@PhoneCallService)
             mainHandler.postDelayed(this, KEEP_ALIVE_INTERVAL_MS)
@@ -379,8 +391,8 @@ class PhoneCallService : Service() {
     private val screenOnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_ON && hasEnabledAccounts()) {
-                Log.i(TAG, "screen on, ensuring SIP registration")
-                PhoneRuntime.core?.ensureRegistered()
+                Log.i(TAG, "screen on, refreshing SIP transport & registration")
+                PhoneRuntime.core?.keepAliveOrRefresh(forceRegister = true)
             }
         }
     }
@@ -398,8 +410,8 @@ class PhoneCallService : Service() {
                 Log.i(TAG, "network switched, refreshing SIP transport & registration")
                 PhoneRuntime.core?.onNetworkChanged()
             } else {
-                Log.i(TAG, "network available, ensuring SIP registration")
-                PhoneRuntime.core?.ensureRegistered()
+                Log.i(TAG, "network available, verifying SIP transport & registration")
+                PhoneRuntime.core?.keepAliveOrRefresh(forceRegister = false)
             }
         }
     }
@@ -477,6 +489,19 @@ class PhoneCallService : Service() {
                 } else {
                     START_NOT_STICKY
                 }
+            }
+            ACTION_PUSH_WAKEUP -> {
+                val hasEnabled = hasEnabledAccounts()
+                if (!hasEnabled) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                val targetExtension = intent.getStringExtra(EXTRA_EXTENSION).orEmpty()
+                showCurrentNotification()
+                acquireRingWakeLock()
+                ensureCoreBootstrapped()
+                PhoneRuntime.core?.onPushWakeup(targetExtension)
+                return START_STICKY
             }
             ACTION_READY -> {
                 IncomingRingController.stopRinging(applicationContext)

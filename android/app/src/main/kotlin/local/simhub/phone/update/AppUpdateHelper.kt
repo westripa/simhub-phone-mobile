@@ -15,6 +15,7 @@ import android.util.Log
 import androidx.core.content.FileProvider
 import local.simhub.phone.MainActivity
 import local.simhub.phone.PhoneRuntime
+import local.simhub.phone.R
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -243,7 +244,9 @@ object AppUpdateHelper {
             {
                 try {
                     store.edit().putLong(KEY_LAST_ATTEMPT_MS, System.currentTimeMillis()).apply()
-                    val remote = fetchLatestManifest(DEFAULT_MANIFEST_URL) ?: return@Thread
+                    val remote = manifestCandidates(appContext).firstNotNullOfOrNull { url ->
+                        runCatching { fetchLatestManifest(url) }.getOrNull()
+                    } ?: return@Thread
                     store.edit().putLong(KEY_LAST_CHECKED_MS, System.currentTimeMillis()).apply()
 
                     val versionInfo = getAppVersion(appContext)
@@ -283,6 +286,20 @@ object AppUpdateHelper {
         val buildNumber: Int?,
         val notes: String,
     )
+
+    private fun manifestCandidates(context: Context): List<String> {
+        val out = mutableListOf<String>()
+        val configured = runCatching {
+            context.getString(R.string.simhub_update_manifest_url).trim()
+        }.getOrDefault("")
+        if (configured.startsWith("https://", ignoreCase = true)) {
+            out.add(configured)
+        }
+        if (!out.contains(DEFAULT_MANIFEST_URL)) {
+            out.add(DEFAULT_MANIFEST_URL)
+        }
+        return out
+    }
 
     private fun fetchLatestManifest(rawUrl: String): ManifestRelease? {
         val url = URL(rawUrl)

@@ -249,6 +249,15 @@ class NativePhoneCore implements PhoneCore {
   }
 
   @override
+  Future<BackgroundReadiness?> dismissBackgroundReadinessPrompt() async {
+    final raw = await _invoke<Map<Object?, Object?>>(
+      'dismissBackgroundReadinessPrompt',
+    );
+    if (raw == null) return null;
+    return BackgroundReadiness.fromMap(raw);
+  }
+
+  @override
   Future<void> openBackgroundSetting(String target) =>
       _invoke<void>('openBackgroundSetting', {'target': target});
 

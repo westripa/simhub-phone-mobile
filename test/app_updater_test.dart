@@ -203,4 +203,69 @@ void main() {
     expect(await updater.consumePendingUpdateOpen(), isFalse);
     expect(opened, 1);
   });
+
+  test('dual-source manifest order falls back to GitHub when mirror fails and requires sha256 for APK fallback', () async {
+    expect(
+      buildManifestUrlOrder(primaryMirrorUrl: 'https://dl.example.test/downloads/mobile/latest.json'),
+      [
+        'https://dl.example.test/downloads/mobile/latest.json',
+        defaultMobileManifestUrl,
+      ],
+    );
+    expect(
+      buildManifestUrlOrder(primaryMirrorUrl: 'http://insecure.example.test/latest.json'),
+      [defaultMobileManifestUrl],
+    );
+
+    final withSha = buildApkDownloadCandidates(const UpdateRelease(
+      version: '0.2.6',
+      tag: 'v0.2.6',
+      downloadUrl: 'https://dl.example.test/downloads/mobile/v0.2.6/SimHub-Phone-v0.2.6-arm64-signed.apk',
+      apkName: 'SimHub-Phone-v0.2.6-arm64-signed.apk',
+      sha256: 'abc123',
+    ));
+    expect(withSha, [
+      'https://dl.example.test/downloads/mobile/v0.2.6/SimHub-Phone-v0.2.6-arm64-signed.apk',
+      'https://github.com/westripa/simhub-phone-mobile/releases/download/v0.2.6/SimHub-Phone-v0.2.6-arm64-signed.apk',
+    ]);
+
+    final withoutSha = buildApkDownloadCandidates(const UpdateRelease(
+      version: '0.2.6',
+      tag: 'v0.2.6',
+      downloadUrl: 'https://dl.example.test/downloads/mobile/v0.2.6/SimHub-Phone-v0.2.6-arm64-signed.apk',
+      apkName: 'SimHub-Phone-v0.2.6-arm64-signed.apk',
+    ));
+    expect(withoutSha, [
+      'https://dl.example.test/downloads/mobile/v0.2.6/SimHub-Phone-v0.2.6-arm64-signed.apk',
+    ]);
+
+    final fetched = <String>[];
+    final updater = AppUpdaterController(
+      manifestUrls: const [
+        'https://dl.example.test/downloads/mobile/latest.json',
+        defaultMobileManifestUrl,
+      ],
+      versionFetcher: () async => const AppVersionInfo(versionName: '0.2.5', versionCode: 205),
+      httpJsonFetcher: (url) async {
+        fetched.add(url);
+        if (url.startsWith('https://dl.example.test/')) {
+          throw StateError('mirror timeout');
+        }
+        return {
+          'version': '0.2.6',
+          'tag': 'v0.2.6',
+          'build_number': 206,
+          'apk_name': 'SimHub-Phone-v0.2.6-arm64-signed.apk',
+          'apk_url': 'https://github.com/westripa/simhub-phone-mobile/releases/download/v0.2.6/SimHub-Phone-v0.2.6-arm64-signed.apk',
+          'sha256': 'abcd1234',
+        };
+      },
+    );
+    final release = await updater.checkForUpdates(silent: false);
+    expect(release?.version, '0.2.6');
+    expect(fetched, [
+      'https://dl.example.test/downloads/mobile/latest.json',
+      defaultMobileManifestUrl,
+    ]);
+  });
 }

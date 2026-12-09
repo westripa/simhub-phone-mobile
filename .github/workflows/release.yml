@@ -57,6 +57,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          UPDATE_MIRROR_BASE_URL: ${{ secrets.UPDATE_MIRROR_BASE_URL }}
         run: |
           VERSION="${GITHUB_REF_NAME:-dev}"
           RAW_VER="${VERSION#v}"
@@ -73,6 +74,13 @@ jobs:
             export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
             SIGNED_SUFFIX="signed"
           fi
+          MIRROR_DART_ARGS=()
+          MIRROR_BASE="${UPDATE_MIRROR_BASE_URL%/}"
+          if [[ "$MIRROR_BASE" == https://* ]]; then
+            MIRROR_MANIFEST="${MIRROR_BASE}/mobile/latest.json"
+            export SIMHUB_UPDATE_MANIFEST_URL="$MIRROR_MANIFEST"
+            MIRROR_DART_ARGS+=(--dart-define="SIMHUB_UPDATE_MANIFEST_URL=${MIRROR_MANIFEST}")
+          fi
           NDK_ARGS=()
           if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
             PREINSTALLED_NDK="$(basename "$ANDROID_NDK_LATEST_HOME")"
@@ -84,6 +92,7 @@ jobs:
             --target-platform android-arm64 \
             -PabiFilters=arm64-v8a \
             ${NDK_ARGS[@]+"${NDK_ARGS[@]}"} \
+            ${MIRROR_DART_ARGS[@]+"${MIRROR_DART_ARGS[@]}"} \
             --build-name="$BUILD_NAME" \
             --build-number="$BUILD_NUMBER"
           mkdir -p release-assets

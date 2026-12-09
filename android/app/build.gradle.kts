@@ -39,6 +39,10 @@ android {
     compileSdk = flutter.compileSdkVersion
     ndkVersion = (project.findProperty("ndkVersion") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: flutter.ndkVersion
 
+    buildFeatures {
+        resValues = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -57,6 +61,14 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+
+        val updateManifestUrl =
+            (project.findProperty("updateManifestUrl") as String? ?: System.getenv("SIMHUB_UPDATE_MANIFEST_URL"))
+                ?.trim()
+                .orEmpty()
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+        resValue("string", "simhub_update_manifest_url", updateManifestUrl)
 
         // PJSIP is built for both the x86_64 emulator and arm64 phones.
         ndk {

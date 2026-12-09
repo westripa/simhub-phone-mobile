@@ -61,11 +61,6 @@ class MainActivity : FlutterActivity() {
         ) {
             missing.add(Manifest.permission.RECORD_AUDIO)
         }
-        if (checkSelfPermission(Manifest.permission.CALL_PHONE) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            missing.add(Manifest.permission.CALL_PHONE)
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -100,7 +95,7 @@ class MainActivity : FlutterActivity() {
         super.onResume()
         PhoneRuntime.activeActivity = WeakReference(this)
         syncLockScreenMode()
-        PhoneRuntime.core?.ensureRegistered()
+        PhoneRuntime.core?.keepAliveOrRefresh(forceRegister = true)
     }
 
     fun syncLockScreenMode(forceForIncoming: Boolean = false) {

@@ -12,7 +12,28 @@ import android.os.PowerManager
 import android.provider.Settings
 
 internal object BackgroundReadinessHelper {
-    fun readStatus(context: Context): Map<String, Any> {
+    private const val PREFS_NAME = "simhub_phone"
+    private const val KEY_DISMISSED_ENHANCEMENTS = "readiness_dismissed_enhancements"
+
+    private data class Snapshot(
+        val notificationsEnabled: Boolean,
+        val fullScreenAllowed: Boolean,
+        val batteryIgnored: Boolean,
+        val channelReady: Boolean,
+        val microphoneGranted: Boolean,
+        val microphoneMuted: Boolean,
+    ) {
+        val enhancementSignature: String
+            get() = "battery=${if (batteryIgnored) 1 else 0}|fsi=${if (fullScreenAllowed) 1 else 0}|ch=${if (channelReady) 1 else 0}"
+
+        val allEnhancementsReady: Boolean
+            get() = batteryIgnored && fullScreenAllowed && channelReady
+
+        val allReady: Boolean
+            get() = notificationsEnabled && microphoneGranted && !microphoneMuted && allEnhancementsReady
+    }
+
+    private fun captureSnapshot(context: Context): Snapshot {
         val nm = context.getSystemService(NotificationManager::class.java)
         val pm = context.getSystemService(PowerManager::class.java)
 
@@ -48,16 +69,46 @@ internal object BackgroundReadinessHelper {
         val audioManager = context.getSystemService(AudioManager::class.java)
         val microphoneMuted = audioManager?.isMicrophoneMute == true
 
+        return Snapshot(
+            notificationsEnabled = notificationsEnabled,
+            fullScreenAllowed = fullScreenAllowed,
+            batteryIgnored = batteryIgnored,
+            channelReady = channelReady,
+            microphoneGranted = microphoneGranted,
+            microphoneMuted = microphoneMuted,
+        )
+    }
+
+    fun readStatus(context: Context): Map<String, Any> {
+        val snap = captureSnapshot(context)
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val dismissedSig = prefs.getString(KEY_DISMISSED_ENHANCEMENTS, null)
+        if (snap.allReady && dismissedSig != null) {
+            prefs.edit().remove(KEY_DISMISSED_ENHANCEMENTS).apply()
+        }
+        val promptSuppressed = !snap.allEnhancementsReady && dismissedSig == snap.enhancementSignature
+
         return mapOf(
             "supported" to true,
-            "notifications_enabled" to notificationsEnabled,
-            "full_screen_intent_allowed" to fullScreenAllowed,
-            "ignoring_battery_optimizations" to batteryIgnored,
-            "incoming_channel_ready" to channelReady,
-            "microphone_granted" to microphoneGranted,
-            "microphone_muted" to microphoneMuted,
+            "notifications_enabled" to snap.notificationsEnabled,
+            "full_screen_intent_allowed" to snap.fullScreenAllowed,
+            "ignoring_battery_optimizations" to snap.batteryIgnored,
+            "incoming_channel_ready" to snap.channelReady,
+            "microphone_granted" to snap.microphoneGranted,
+            "microphone_muted" to snap.microphoneMuted,
+            "prompt_suppressed" to promptSuppressed,
             "manufacturer" to Build.MANUFACTURER.orEmpty().lowercase(),
         )
+    }
+
+    fun dismissPrompt(context: Context) {
+        val snap = captureSnapshot(context)
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (snap.allEnhancementsReady) {
+            prefs.edit().remove(KEY_DISMISSED_ENHANCEMENTS).apply()
+        } else {
+            prefs.edit().putString(KEY_DISMISSED_ENHANCEMENTS, snap.enhancementSignature).apply()
+        }
     }
 
     fun openSetting(context: Context, target: String) {

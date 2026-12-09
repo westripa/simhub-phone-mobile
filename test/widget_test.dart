@@ -470,6 +470,80 @@ void main() {
       expect(controller.call?.muted, isFalse);
     },
   );
+
+  testWidgets(
+    'HomeShell skips auto-prompt when enhancement readiness is suppressed unless critical items fail',
+    (tester) async {
+      _setPhoneViewport(tester);
+      const account = SipAccountConfig(
+        username: 'd_u2',
+        phoneNumber: '+12025550188',
+        domain: 'webrtc.local',
+        registrarUri: 'sip:webrtc.local:5061;transport=tls',
+        password: 'pw',
+      );
+
+      final suppressedCore = _WidgetReadinessFakeCore(
+        const BackgroundReadiness(
+          supported: true,
+          notificationsEnabled: true,
+          fullScreenIntentAllowed: false,
+          ignoringBatteryOptimizations: true,
+          incomingChannelReady: true,
+          promptSuppressed: true,
+        ),
+        initialAccounts: const [account],
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomeShell(key: const ValueKey('suppressed'), core: suppressedCore),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('开启后台与锁屏来电提醒'), findsNothing);
+
+      final dismissableCore = _WidgetReadinessFakeCore(
+        const BackgroundReadiness(
+          supported: true,
+          notificationsEnabled: true,
+          fullScreenIntentAllowed: false,
+          ignoringBatteryOptimizations: true,
+          incomingChannelReady: true,
+        ),
+        initialAccounts: const [account],
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomeShell(key: const ValueKey('dismissable'), core: dismissableCore),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('开启后台与锁屏来电提醒'), findsOneWidget);
+      await tester.tap(find.text('稍后提醒'));
+      await tester.pumpAndSettle();
+      expect(dismissableCore.dismissCalls, 1);
+
+      final criticalCore = _WidgetReadinessFakeCore(
+        const BackgroundReadiness(
+          supported: true,
+          notificationsEnabled: true,
+          fullScreenIntentAllowed: false,
+          ignoringBatteryOptimizations: true,
+          incomingChannelReady: true,
+          microphoneGranted: false,
+          promptSuppressed: true,
+        ),
+        initialAccounts: const [account],
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomeShell(key: const ValueKey('critical'), core: criticalCore),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('开启麦克风与通话权限'), findsOneWidget);
+    },
+  );
 }
 
 class _StreamingBatchFakeCore extends FakePhoneCore {
@@ -486,9 +560,27 @@ class _WidgetReadinessFakeCore extends FakePhoneCore {
 
   BackgroundReadiness readiness;
   final List<String> openedTargets = [];
+  int dismissCalls = 0;
 
   @override
   Future<BackgroundReadiness?> getBackgroundReadiness() async => readiness;
+
+  @override
+  Future<BackgroundReadiness?> dismissBackgroundReadinessPrompt() async {
+    dismissCalls++;
+    readiness = BackgroundReadiness(
+      supported: readiness.supported,
+      notificationsEnabled: readiness.notificationsEnabled,
+      fullScreenIntentAllowed: readiness.fullScreenIntentAllowed,
+      ignoringBatteryOptimizations: readiness.ignoringBatteryOptimizations,
+      incomingChannelReady: readiness.incomingChannelReady,
+      microphoneGranted: readiness.microphoneGranted,
+      microphoneMuted: readiness.microphoneMuted,
+      promptSuppressed: true,
+      manufacturer: readiness.manufacturer,
+    );
+    return readiness;
+  }
 
   @override
   Future<void> openBackgroundSetting(String target) async {

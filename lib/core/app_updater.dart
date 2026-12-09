@@ -11,6 +11,42 @@ const defaultMobileGitHubApiUrl =
     'https://api.github.com/repos/westripa/simhub-phone-mobile/releases/latest';
 const defaultMobileReleasesPageUrl =
     'https://github.com/westripa/simhub-phone-mobile/releases';
+const configuredMobileMirrorManifestUrl = String.fromEnvironment(
+  'SIMHUB_UPDATE_MANIFEST_URL',
+);
+
+List<String> buildManifestUrlOrder({String? primaryMirrorUrl}) {
+  final primary =
+      (primaryMirrorUrl ?? configuredMobileMirrorManifestUrl).trim();
+  final urls = <String>[];
+  final uri = Uri.tryParse(primary);
+  if (primary.isNotEmpty &&
+      uri != null &&
+      uri.scheme == 'https' &&
+      uri.host.isNotEmpty) {
+    urls.add(primary);
+  }
+  if (!urls.contains(defaultMobileManifestUrl)) {
+    urls.add(defaultMobileManifestUrl);
+  }
+  return urls;
+}
+
+List<String> buildApkDownloadCandidates(UpdateRelease release) {
+  final primary = release.downloadUrl.trim();
+  final candidates = <String>[if (primary.isNotEmpty) primary];
+  final hasDigest = (release.sha256 ?? '').trim().isNotEmpty;
+  final tag = release.tag.trim();
+  final apkName = release.apkName.trim();
+  if (hasDigest && tag.isNotEmpty && apkName.isNotEmpty) {
+    final ghUrl =
+        'https://github.com/westripa/simhub-phone-mobile/releases/download/${Uri.encodeComponent(tag)}/${Uri.encodeComponent(apkName)}';
+    if (!candidates.contains(ghUrl)) {
+      candidates.add(ghUrl);
+    }
+  }
+  return candidates;
+}
 
 enum AppUpdateStatus {
   idle,
@@ -171,7 +207,11 @@ class AppUpdaterController extends ChangeNotifier {
     this._pendingOpenConsumer,
     this._checkRecorder,
     this.onOpenSheetRequested,
-  }) : _method = methodChannel ?? const MethodChannel('simhub.phone/core');
+    this.httpJsonFetcher,
+    List<String>? manifestUrls,
+  })  : _method = methodChannel ?? const MethodChannel('simhub.phone/core'),
+        _manifestUrls =
+            List.unmodifiable(manifestUrls ?? buildManifestUrlOrder());
 
   AppUpdaterController.disabled()
       : supported = false,
@@ -188,7 +228,9 @@ class AppUpdaterController extends ChangeNotifier {
         _notificationCanceller = null,
         _pendingOpenConsumer = null,
         _checkRecorder = null,
-        onOpenSheetRequested = null;
+        onOpenSheetRequested = null,
+        _manifestUrls = const [defaultMobileManifestUrl],
+        httpJsonFetcher = null;
 
   final bool supported;
   final bool autoCheckEnabled;
@@ -204,6 +246,8 @@ class AppUpdaterController extends ChangeNotifier {
   final UpdateNotificationCanceller? _notificationCanceller;
   final PendingUpdateOpenConsumer? _pendingOpenConsumer;
   final UpdateCheckRecorder? _checkRecorder;
+  final List<String> _manifestUrls;
+  final Future<Map<String, dynamic>?> Function(String url)? httpJsonFetcher;
   VoidCallback? onOpenSheetRequested;
 
   AppUpdateStatus status = AppUpdateStatus.idle;
@@ -270,14 +314,30 @@ class AppUpdaterController extends ChangeNotifier {
     if (_manifestFetcher != null) {
       return _manifestFetcher();
     }
-    final manifestJson = await _httpGetJson(defaultMobileManifestUrl);
-    if (manifestJson != null) {
-      final parsed = UpdateRelease.fromManifestJson(manifestJson);
-      if (parsed != null) return parsed;
+    final fetcher = httpJsonFetcher ?? _httpGetJson;
+    Object? lastErr;
+    for (final url in _manifestUrls) {
+      try {
+        final manifestJson = await fetcher(url);
+        if (manifestJson != null) {
+          final parsed = UpdateRelease.fromManifestJson(manifestJson);
+          if (parsed != null) return parsed;
+        }
+      } catch (err) {
+        lastErr = err;
+      }
     }
-    final ghJson = await _httpGetJson(defaultMobileGitHubApiUrl);
-    if (ghJson != null) {
-      return UpdateRelease.fromGitHubReleaseJson(ghJson);
+    try {
+      final ghJson = await fetcher(defaultMobileGitHubApiUrl);
+      if (ghJson != null) {
+        final parsed = UpdateRelease.fromGitHubReleaseJson(ghJson);
+        if (parsed != null) return parsed;
+      }
+    } catch (err) {
+      lastErr ??= err;
+    }
+    if (lastErr != null) {
+      throw lastErr;
     }
     return null;
   }
@@ -296,12 +356,43 @@ class AppUpdaterController extends ChangeNotifier {
     final safeName = release.apkName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
     final target = File('$cacheDirPath/$safeName');
     final tmp = File('${target.path}.part');
+    final candidates = buildApkDownloadCandidates(release);
+    if (candidates.isEmpty) {
+      throw StateError('更新下载地址无效');
+    }
+    Object? lastErr;
+    for (final rawUrl in candidates) {
+      try {
+        await _downloadApkToTarget(
+          Uri.parse(rawUrl),
+          target,
+          tmp,
+          release.size,
+          onProgress,
+        );
+        return target.path;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (lastErr != null) {
+      throw lastErr;
+    }
+    throw StateError('安装包下载失败');
+  }
+
+  Future<void> _downloadApkToTarget(
+    Uri uri,
+    File target,
+    File tmp,
+    int? expectedSize,
+    void Function(int received, int? total) onProgress,
+  ) async {
     if (await tmp.exists()) {
       await tmp.delete();
     }
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
-      final uri = Uri.parse(release.downloadUrl);
       if (uri.scheme != 'https') {
         throw StateError('更新下载地址必须使用 HTTPS');
       }
@@ -311,7 +402,7 @@ class AppUpdaterController extends ChangeNotifier {
       if (res.statusCode < 200 || res.statusCode >= 300) {
         throw HttpException('HTTP ${res.statusCode}', uri: uri);
       }
-      final total = res.contentLength > 0 ? res.contentLength : release.size;
+      final total = res.contentLength > 0 ? res.contentLength : expectedSize;
       var received = 0;
       onProgress(0, total);
       final sink = tmp.openWrite();
@@ -329,7 +420,6 @@ class AppUpdaterController extends ChangeNotifier {
         await target.delete();
       }
       await tmp.rename(target.path);
-      return target.path;
     } catch (_) {
       if (await tmp.exists()) {
         await tmp.delete().catchError((_) => tmp);
