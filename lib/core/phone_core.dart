@@ -5,6 +5,23 @@ import '../models/sound_settings.dart';
 /// `device` multiplex mode shares 1 SIP transport across 512+ numbers.
 const int maxLiveSipTransports = 8;
 
+final RegExp _phoneSeparatorPattern = RegExp(r'[\s\-\(\)]+');
+final RegExp _phoneDigitsPattern = RegExp(r'^\+?(\d{7,15})$');
+
+/// Normalizes a phone number into a digit-only identity (without leading `+`)
+/// so re-provisioning the same number on a new domain or device SIP account
+/// updates the existing entry instead of creating duplicates.
+///
+/// Returns an empty string for non-number usernames or short extensions (< 7 digits).
+String canonicalPhoneIdentity(String phoneNumber, [String username = '']) {
+  final primary = phoneNumber.trim();
+  final raw = primary.isNotEmpty ? primary : username.trim();
+  if (raw.isEmpty) return '';
+  final compact = raw.replaceAll(_phoneSeparatorPattern, '');
+  final match = _phoneDigitsPattern.firstMatch(compact);
+  return match == null ? '' : match.group(1)!;
+}
+
 enum CoreRegistration { unregistered, registering, registered, failed }
 
 enum AudioRoute { earpiece, speaker, wired, bluetooth }
@@ -106,6 +123,8 @@ class SipAccountConfig {
   final bool nullAudio;
   final bool multiplex;
 
+  String get phoneIdentity => canonicalPhoneIdentity(phoneNumber, username);
+
   String get accountKey {
     final user = username.trim();
     final dom = domain.trim();
@@ -177,8 +196,18 @@ class CoreAccountState {
   final CoreRegistration registration;
   final String? reason;
 
+  String get phoneIdentity => canonicalPhoneIdentity(phoneNumber, username);
+
   String get displayNumber =>
       phoneNumber.trim().isNotEmpty ? phoneNumber.trim() : username;
+
+  /// True when an enabled account is in a registration-failed state or carries
+  /// a blocking error (such as missing credentials) while unregistered.
+  bool get isInvalidOrFailed =>
+      enabled &&
+      (registration == CoreRegistration.failed ||
+          (registration == CoreRegistration.unregistered &&
+              (!hasCredential || (reason != null && reason!.trim().isNotEmpty))));
 
   String get sipTransportKey => multiplex
       ? 'mux|$username|$authUsername|$domain|$realm|$registrarUri|$transport|$srtp'
@@ -543,6 +572,12 @@ abstract class PhoneCore {
   });
   Future<void> setAccountEnabled(String accountKey, bool enabled);
   Future<void> removeAccount(String accountKey);
+  Future<List<CoreAccountState>> removeAccounts(List<String> accountKeys) async {
+    for (final key in accountKeys) {
+      await removeAccount(key);
+    }
+    return loadAccounts();
+  }
   Future<void> selectDefaultAccount(String accountKey);
 
   Future<void> dial(String number, {String? accountKey});

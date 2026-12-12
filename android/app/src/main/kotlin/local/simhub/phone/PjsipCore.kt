@@ -76,6 +76,8 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         private const val KEEPALIVE_PROBE_TIMEOUT_MS = 12_000L
         private const val FORCE_REFRESH_MIN_IDLE_MS = 15_000L
         private const val TRANSPORT_RECONNECT_DEBOUNCE_MS = 350L
+        private const val AUTH_COOLDOWN_THRESHOLD = 3
+        private const val AUTH_COOLDOWN_MS = 300_000L
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -92,7 +94,8 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
     private val regStates = LinkedHashMap<String, String>()
     private val regReasons = LinkedHashMap<String, String?>()
     private val capacityBlockedAccountKeys = mutableSetOf<String>()
-    private val authRejectedSipKeys = LinkedHashSet<String>()
+    private val authRejectCounts = HashMap<String, Int>()
+    private val authCooldownUntilMs = HashMap<String, Long>()
     private val lastTransportActivityAtMs = HashMap<String, Long>()
     private val keepAliveProbeSentAtMs = HashMap<String, Long>()
     private var regWaveGen = 0
@@ -179,13 +182,14 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
             group == null || managedAccounts[sipKey]?.signature != group.first().configSignature()
         }
         for (sipKey in keysToRemove) {
-            authRejectedSipKeys.remove(sipKey)
+            clearAuthRejection(sipKey)
             lastTransportActivityAtMs.remove(sipKey)
             keepAliveProbeSentAtMs.remove(sipKey)
             val existing = managedAccounts.remove(sipKey) ?: continue
             destroyAccount(existing.account)
         }
-        authRejectedSipKeys.retainAll(enabledBySipKey.keys)
+        authRejectCounts.keys.retainAll(enabledBySipKey.keys)
+        authCooldownUntilMs.keys.retainAll(enabledBySipKey.keys)
         lastTransportActivityAtMs.keys.retainAll(enabledBySipKey.keys)
         keepAliveProbeSentAtMs.keys.retainAll(enabledBySipKey.keys)
 
@@ -223,7 +227,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
                         regStates[member.accountKey] = sharedState
                         regReasons[member.accountKey] = sharedReason
                     }
-                    if (registerNow && sharedState != "registered" && sharedState != "registering" && !authRejectedSipKeys.contains(sipKey)) {
+                    if (registerNow && sharedState != "registered" && sharedState != "registering" && !isAuthInCooldown(sipKey)) {
                         toRegisterKeys.add(sipKey)
                     }
                     continue
@@ -267,7 +271,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         main.removeCallbacks(retryRunnable)
         retryScheduled = false
         retryAttempt = 0
-        authRejectedSipKeys.clear()
+        clearAllAuthRejections()
         val enabledBySipKey = LinkedHashMap<String, MutableList<StoredSipAccount>>()
         for (acc in storedOrder) {
             if (acc.enabled && acc.hasCredential) {
@@ -323,7 +327,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         var changed = false
         val toRegisterKeys = mutableListOf<String>()
         for ((sipKey, group) in enabledBySipKey) {
-            if (authRejectedSipKeys.contains(sipKey)) continue
+            if (isAuthInCooldown(sipKey)) continue
             val allActiveOrInFlight = group.all {
                 val s = regStates[it.accountKey]
                 s == "registered" || s == "registering"
@@ -436,6 +440,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
             main.post { onPushWakeup(targetExtension) }
             return
         }
+        clearAllAuthRejections()
         ensureRegistered(fromTimer = false)
         if (endpoint == null || shuttingDownEndpoint) return
         if (synchronized(callLock) { activeCall != null }) return
@@ -532,7 +537,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         val result = mutableListOf<String>()
         for ((sipKey, managed) in managedAccounts) {
             if (!isStreamAccount(managed.stored)) continue
-            if (authRejectedSipKeys.contains(sipKey)) continue
+            if (isAuthInCooldown(sipKey)) continue
             val group = storedOrder.filter {
                 it.enabled && it.hasCredential && it.sipTransportKey() == sipKey
             }
@@ -551,7 +556,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         reason: String,
         shutdownZombieTransport: Boolean,
     ) {
-        val uniqueKeys = sipKeys.distinct().filter { managedAccounts.containsKey(it) && !authRejectedSipKeys.contains(it) }
+        val uniqueKeys = sipKeys.distinct().filter { managedAccounts.containsKey(it) && !isAuthInCooldown(it) }
         if (uniqueKeys.isEmpty() || endpoint == null || shuttingDownEndpoint) return
         if (synchronized(callLock) { activeCall != null }) {
             pendingRegRefreshAfterCall = true
@@ -599,18 +604,38 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
             runCatching { ep.handleIpChange(IpChangeParam()) }
                 .onFailure { Log.w("PjsipCore", "handleIpChange failed: ${it.message}") }
         }
+        authCooldownUntilMs.clear()
         ensureRegistered()
     }
 
     private fun isPermanentAuthFailure(code: Int): Boolean =
         code == 401 || code == 403 || code == 407
 
+    private fun isAuthInCooldown(sipKey: String, nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
+        val until = authCooldownUntilMs[sipKey] ?: return false
+        if (nowMs >= until) {
+            authCooldownUntilMs.remove(sipKey)
+            return false
+        }
+        return true
+    }
+
+    private fun clearAuthRejection(sipKey: String) {
+        authRejectCounts.remove(sipKey)
+        authCooldownUntilMs.remove(sipKey)
+    }
+
+    private fun clearAllAuthRejections() {
+        authRejectCounts.clear()
+        authCooldownUntilMs.clear()
+    }
+
     private fun hasRetryableUnregisteredAccounts(list: List<StoredSipAccount> = storedOrder): Boolean =
         list.any {
             it.enabled &&
                 it.hasCredential &&
                 !capacityBlockedAccountKeys.contains(it.accountKey) &&
-                !authRejectedSipKeys.contains(it.sipTransportKey()) &&
+                !isAuthInCooldown(it.sipTransportKey()) &&
                 regStates[it.accountKey] != "registered"
         }
 
@@ -682,7 +707,9 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
             return
         }
         if (retryScheduled) return
-        val delay = retryDelaysMs[retryAttempt.coerceAtMost(retryDelaysMs.lastIndex)]
+        val baseDelay = retryDelaysMs[retryAttempt.coerceAtMost(retryDelaysMs.lastIndex)]
+        val jitter = kotlin.random.Random.nextLong(0L, (baseDelay / 5L).coerceAtLeast(1L))
+        val delay = baseDelay + jitter
         retryAttempt++
         retryScheduled = true
         Log.i("PjsipCore", "scheduling SIP registration retry in ${delay}ms (attempt=$retryAttempt)")
@@ -698,7 +725,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         pendingRegRefreshAfterCall = false
         retryScheduled = false
         retryAttempt = 0
-        authRejectedSipKeys.clear()
+        clearAllAuthRejections()
         lastTransportActivityAtMs.clear()
         keepAliveProbeSentAtMs.clear()
         for ((_, managed) in managedAccounts) {
@@ -971,13 +998,21 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
             if (!managedAccounts.containsKey(sipKey)) return@post
             keepAliveProbeSentAtMs.remove(sipKey)
             if (registered) {
-                authRejectedSipKeys.remove(sipKey)
+                clearAuthRejection(sipKey)
                 lastTransportActivityAtMs[sipKey] = SystemClock.elapsedRealtime()
             } else if (isPermanentAuthFailure(code)) {
-                if (authRejectedSipKeys.add(sipKey)) {
+                val count = (authRejectCounts[sipKey] ?: 0) + 1
+                authRejectCounts[sipKey] = count
+                if (count >= AUTH_COOLDOWN_THRESHOLD) {
+                    authCooldownUntilMs[sipKey] = SystemClock.elapsedRealtime() + AUTH_COOLDOWN_MS
                     Log.w(
                         "PjsipCore",
-                        "permanent SIP auth rejection account=${maskId(sipKey)} code=$code; auto-retry paused",
+                        "repeated SIP auth rejection account=${maskId(sipKey)} code=$code count=$count; cooling down ${AUTH_COOLDOWN_MS / 1000}s",
+                    )
+                } else {
+                    Log.w(
+                        "PjsipCore",
+                        "transient SIP auth rejection account=${maskId(sipKey)} code=$code count=$count/$AUTH_COOLDOWN_THRESHOLD; will retry",
                     )
                 }
             }
@@ -1226,7 +1261,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
             pendingRegRefreshAfterCall = false
             retryScheduled = false
             retryAttempt = 0
-            authRejectedSipKeys.clear()
+            clearAllAuthRejections()
             lastTransportActivityAtMs.clear()
             keepAliveProbeSentAtMs.clear()
             for ((_, managed) in managedAccounts) {

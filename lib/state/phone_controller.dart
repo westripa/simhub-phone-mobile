@@ -174,6 +174,13 @@ class PhoneController extends ChangeNotifier {
   int get onlineCount =>
       accounts.where((a) => a.registration == CoreRegistration.registered).length;
 
+  List<CoreAccountState> get failedAccounts => [
+        for (final acc in accounts)
+          if (acc.isInvalidOrFailed) acc,
+      ];
+
+  int get failedCount => accounts.where((a) => a.isInvalidOrFailed).length;
+
   bool get canDial =>
       _started &&
       call == null &&
@@ -478,6 +485,10 @@ class PhoneController extends ChangeNotifier {
         urlFetcher,
   }) async {
     final existingKeys = {for (final acc in accounts) acc.accountKey};
+    final existingPhoneIds = {
+      for (final acc in accounts)
+        if (acc.phoneIdentity.isNotEmpty) acc.phoneIdentity,
+    };
     final collected = <String, SipAccountConfig>{};
     final failures = <String>[];
     final tlsFailedUrls = <String>[];
@@ -508,7 +519,10 @@ class PhoneController extends ChangeNotifier {
           allowSelfSignedTls: allowSelfSignedLan,
         );
         for (final cfg in configs) {
-          collected[cfg.accountKey] = cfg;
+          final dedupKey = cfg.phoneIdentity.isNotEmpty
+              ? 'phone:${cfg.phoneIdentity}'
+              : 'key:${cfg.accountKey}';
+          collected[dedupKey] = cfg;
         }
       } on FormatException catch (err) {
         final label = isUrl ? _shortUrlLabel(normalizedUrl, i + 1) : '第 ${i + 1} 项';
@@ -558,7 +572,10 @@ class PhoneController extends ChangeNotifier {
     var updatedCount = 0;
     final boundNumbers = <String>[];
     for (final cfg in configs) {
-      if (existingKeys.contains(cfg.accountKey)) {
+      final isExisting = existingKeys.contains(cfg.accountKey) ||
+          (cfg.phoneIdentity.isNotEmpty &&
+              existingPhoneIds.contains(cfg.phoneIdentity));
+      if (isExisting) {
         updatedCount++;
       } else {
         addedCount++;
@@ -618,17 +635,41 @@ class PhoneController extends ChangeNotifier {
   }
 
   Future<void> removeAccount(String accountKey) async {
-    await _core.removeAccount(accountKey);
-    final refreshed = await _core.loadAccounts();
+    await removeAccounts([accountKey]);
+  }
+
+  Future<int> removeAccounts(Iterable<String> accountKeys) async {
+    if (call != null) {
+      throw StateError('通话进行中无法清除号码');
+    }
+    final existingKeys = {for (final acc in accounts) acc.accountKey};
+    final targets = <String>[];
+    final seen = <String>{};
+    for (final raw in accountKeys) {
+      final key = raw.trim();
+      if (key.isEmpty || !existingKeys.contains(key) || !seen.add(key)) {
+        continue;
+      }
+      targets.add(key);
+    }
+    if (targets.isEmpty) return 0;
+
+    final refreshed = await _core.removeAccounts(targets);
     _applyAccounts(refreshed);
     if (accounts.isEmpty) {
       registration = CoreRegistration.unregistered;
-      notifyListeners();
     } else {
       _syncAggregateRegistration();
-      notifyListeners();
     }
+    notifyListeners();
+    return targets.length;
   }
+
+  Future<int> removeFailedAccounts() =>
+      removeAccounts([for (final acc in failedAccounts) acc.accountKey]);
+
+  Future<int> removeAllAccounts() =>
+      removeAccounts([for (final acc in accounts) acc.accountKey]);
 
   Future<void> selectDefaultAccount(String accountKey) async {
     await _core.selectDefaultAccount(accountKey);

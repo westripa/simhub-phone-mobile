@@ -26,11 +26,214 @@ class _NumbersPageState extends State<NumbersPage> {
   String _selectedGroup = _allGroupsKey;
   final TextEditingController _searchCtl = TextEditingController();
   String _query = '';
+  bool _selectionMode = false;
+  final Set<String> _selectedKeys = <String>{};
+  bool _removing = false;
 
   @override
   void dispose() {
     _searchCtl.dispose();
     super.dispose();
+  }
+
+  void _enterSelectionMode([String? initialKey]) {
+    if (widget.controller.call != null || widget.controller.accounts.isEmpty) {
+      return;
+    }
+    setState(() {
+      _selectionMode = true;
+      _selectedKeys.clear();
+      if (initialKey != null && initialKey.isNotEmpty) {
+        _selectedKeys.add(initialKey);
+      }
+    });
+  }
+
+  void _exitSelectionMode() {
+    if (!_selectionMode && _selectedKeys.isEmpty) return;
+    setState(() {
+      _selectionMode = false;
+      _selectedKeys.clear();
+    });
+  }
+
+  void _toggleSelection(String accountKey) {
+    setState(() {
+      if (!_selectedKeys.remove(accountKey)) {
+        _selectedKeys.add(accountKey);
+      }
+    });
+  }
+
+  void _toggleSelectVisible(List<CoreAccountState> visibleAccounts) {
+    final visibleKeys = [for (final acc in visibleAccounts) acc.accountKey];
+    final allVisibleSelected =
+        visibleKeys.isNotEmpty && visibleKeys.every(_selectedKeys.contains);
+    setState(() {
+      if (allVisibleSelected) {
+        _selectedKeys.removeAll(visibleKeys);
+      } else {
+        _selectedKeys.addAll(visibleKeys);
+      }
+    });
+  }
+
+  void _invertVisibleSelection(List<CoreAccountState> visibleAccounts) {
+    setState(() {
+      for (final acc in visibleAccounts) {
+        if (!_selectedKeys.remove(acc.accountKey)) {
+          _selectedKeys.add(acc.accountKey);
+        }
+      }
+    });
+  }
+
+  Future<void> _confirmAndRemove({
+    required String title,
+    required String description,
+    required String confirmLabel,
+    required List<CoreAccountState> targets,
+    bool showReasons = false,
+  }) async {
+    if (targets.isEmpty || _removing) return;
+    if (widget.controller.call != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('通话进行中无法清除号码')),
+      );
+      return;
+    }
+    final colors = Theme.of(context).colorScheme;
+    final preview = targets.take(5).toList();
+    final remaining = targets.length - preview.length;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(description),
+              const SizedBox(height: 12),
+              for (final acc in preview)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text(
+                    _formatPreviewLine(acc, showReason: showReasons),
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: showReasons
+                              ? colors.error
+                              : colors.onSurfaceVariant,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                  ),
+                ),
+              if (remaining > 0)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    '…等共 ${targets.length} 个号码',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: colors.error,
+              foregroundColor: colors.onError,
+            ),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: Text(confirmLabel),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _removing = true);
+    try {
+      final removed = await widget.controller.removeAccounts([
+        for (final acc in targets) acc.accountKey,
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _selectionMode = false;
+        _selectedKeys.clear();
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已清除 $removed 个号码')),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('清除失败：$error')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _removing = false);
+      }
+    }
+  }
+
+  String _formatPreviewLine(
+    CoreAccountState acc, {
+    required bool showReason,
+  }) {
+    final base = acc.label.trim().isNotEmpty
+        ? '• ${acc.displayNumber}（${acc.label.trim()}）'
+        : '• ${acc.displayNumber}';
+    if (!showReason) return base;
+    final formatted = formatRegistrationError(acc.reason);
+    final reasonText = (formatted != null && formatted.isNotEmpty)
+        ? formatted
+        : (!acc.hasCredential ? '缺少凭据' : '注册异常');
+    return '$base · $reasonText';
+  }
+
+  Future<void> _handleCleanupMenu(String action) async {
+    final ctrl = widget.controller;
+    switch (action) {
+      case 'multi':
+        _enterSelectionMode();
+      case 'failed':
+        final failed = ctrl.failedAccounts;
+        if (failed.isEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('当前没有报错或失效的号码')),
+          );
+          return;
+        }
+        await _confirmAndRemove(
+          title: '清除失效号码',
+          description:
+              '检测到 ${failed.length} 个报错/失效号码（不会影响在线、连接中或已停用的号码，也不会删除本地通话记录）：',
+          confirmLabel: '清除失效号码',
+          targets: failed,
+          showReasons: true,
+        );
+      case 'all':
+        final all = List<CoreAccountState>.from(ctrl.accounts);
+        if (all.isEmpty) return;
+        await _confirmAndRemove(
+          title: '清除全部号码',
+          description:
+              '确定要一键清除本机全部 ${all.length} 个已绑定号码吗？清除后需要重新扫码或导入配网才能接打电话。\n\n本地通话记录会保留，不会被删除。',
+          confirmLabel: '确认全部清除',
+          targets: all,
+        );
+    }
   }
 
   Future<void> _editMeta(CoreAccountState acc) async {
@@ -88,6 +291,13 @@ class _NumbersPageState extends State<NumbersPage> {
     final colors = Theme.of(context).colorScheme;
     final ctrl = widget.controller;
     final accounts = ctrl.accounts;
+    final busy = ctrl.call != null || _removing;
+    final failedAccounts = ctrl.failedAccounts;
+    final existingKeySet = {for (final acc in accounts) acc.accountKey};
+    final activeSelectionMode = _selectionMode && accounts.isNotEmpty && !busy;
+    final validSelectedKeys = activeSelectionMode
+        ? _selectedKeys.where(existingKeySet.contains).toSet()
+        : const <String>{};
 
     final groupCounts = <String, int>{};
     for (final acc in accounts) {
@@ -242,40 +452,187 @@ class _NumbersPageState extends State<NumbersPage> {
                   ),
                 ],
                 const SizedBox(height: 18),
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  alignment: WrapAlignment.spaceBetween,
                   children: [
-                    Text(
-                      '已绑定号码（${accounts.length}）',
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.w600,
-                          ),
-                    ),
-                    const Spacer(),
-                    if (accounts.isNotEmpty && !ctrl.demoMode) ...[
-                      if (accounts.any(
-                        (a) => a.enabled && a.registration != CoreRegistration.registered,
-                      ))
-                        TextButton.icon(
-                          onPressed: () => ctrl.reconnectAll(),
-                          icon: const Icon(Icons.refresh, size: 16),
-                          label: const Text('重新连接'),
-                          style: TextButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                          ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '已绑定号码（${accounts.length}）',
+                          style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
                         ),
-                      const SizedBox(width: 4),
-                      Text(
-                        '${ctrl.onlineCount}/${accounts.where((a) => a.enabled).length} 在线',
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: colors.primary,
-                              fontWeight: FontWeight.w600,
+                        if (accounts.isNotEmpty && !ctrl.demoMode) ...[
+                          const SizedBox(width: 8),
+                          Text(
+                            '${ctrl.onlineCount}/${accounts.where((a) => a.enabled).length} 在线',
+                            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                  color: colors.primary,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    if (accounts.isNotEmpty)
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (!activeSelectionMode &&
+                              !ctrl.demoMode &&
+                              accounts.any(
+                                (a) =>
+                                    a.enabled &&
+                                    a.registration != CoreRegistration.registered,
+                              ))
+                            TextButton.icon(
+                              onPressed: busy ? null : () => ctrl.reconnectAll(),
+                              icon: const Icon(Icons.refresh, size: 16),
+                              label: const Text('重新连接'),
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(horizontal: 8),
+                              ),
                             ),
+                          if (activeSelectionMode)
+                            TextButton(
+                              onPressed: _exitSelectionMode,
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(horizontal: 8),
+                              ),
+                              child: const Text('完成'),
+                            )
+                          else
+                            PopupMenuButton<String>(
+                              key: const ValueKey('numbers_cleanup_menu'),
+                              enabled: !busy,
+                              tooltip: '清理号码',
+                              onSelected: _handleCleanupMenu,
+                              itemBuilder: (context) => [
+                                const PopupMenuItem(
+                                  value: 'multi',
+                                  child: Row(
+                                    children: [
+                                      Icon(Icons.checklist_rtl, size: 18),
+                                      SizedBox(width: 10),
+                                      Text('多选清除'),
+                                    ],
+                                  ),
+                                ),
+                                PopupMenuItem(
+                                  value: 'failed',
+                                  enabled: failedAccounts.isNotEmpty,
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        Icons.error_outline,
+                                        size: 18,
+                                        color: failedAccounts.isNotEmpty
+                                            ? colors.error
+                                            : colors.onSurfaceVariant,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Text(
+                                        '清除失效号码（${failedAccounts.length}）',
+                                        style: TextStyle(
+                                          color: failedAccounts.isNotEmpty
+                                              ? colors.error
+                                              : null,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                PopupMenuItem(
+                                  value: 'all',
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        Icons.delete_forever_outlined,
+                                        size: 18,
+                                        color: colors.error,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Text(
+                                        '清除全部号码（${accounts.length}）',
+                                        style: TextStyle(color: colors.error),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 6,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.delete_sweep_outlined,
+                                      size: 17,
+                                      color: busy
+                                          ? colors.onSurface.withValues(alpha: 0.38)
+                                          : colors.error,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      '清理',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                        color: busy
+                                            ? colors.onSurface.withValues(alpha: 0.38)
+                                            : colors.error,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
-                    ],
                   ],
                 ),
                 const SizedBox(height: 8),
+                if (activeSelectionMode) ...[
+                  _SelectionActionBar(
+                    selectedCount: validSelectedKeys.length,
+                    totalCount: accounts.length,
+                    visibleCount: visibleAccounts.length,
+                    allVisibleSelected: visibleAccounts.isNotEmpty &&
+                        visibleAccounts.every(
+                          (a) => validSelectedKeys.contains(a.accountKey),
+                        ),
+                    isFiltered: activeFilter != _allGroupsKey || q.isNotEmpty,
+                    removing: _removing,
+                    onToggleSelectVisible: () =>
+                        _toggleSelectVisible(visibleAccounts),
+                    onInvertVisible: () => _invertVisibleSelection(visibleAccounts),
+                    onCancel: _exitSelectionMode,
+                    onDeleteSelected: () {
+                      final targets = [
+                        for (final acc in accounts)
+                          if (validSelectedKeys.contains(acc.accountKey)) acc,
+                      ];
+                      _confirmAndRemove(
+                        title: '清除已选号码',
+                        description:
+                            '确定要移除已选中的 ${targets.length} 个号码吗？仅清除本机已绑定号码，不会删除本地通话记录。',
+                        confirmLabel: '确认清除',
+                        targets: targets,
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                ],
                 if (accounts.isEmpty)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 28),
@@ -363,7 +720,13 @@ class _NumbersPageState extends State<NumbersPage> {
                   padding: const EdgeInsets.only(bottom: 8),
                   child: _AccountTile(
                     account: acc,
-                    busy: ctrl.call != null,
+                    busy: busy,
+                    selectionMode: activeSelectionMode,
+                    selected: validSelectedKeys.contains(acc.accountKey),
+                    onToggleSelect: () => _toggleSelection(acc.accountKey),
+                    onLongPress: busy || activeSelectionMode
+                        ? null
+                        : () => _enterSelectionMode(acc.accountKey),
                     onTapDefault: () => ctrl.selectDefaultAccount(acc.accountKey),
                     onAction: (action) async {
                       switch (action) {
@@ -395,18 +758,134 @@ class _NumbersPageState extends State<NumbersPage> {
   }
 }
 
+class _SelectionActionBar extends StatelessWidget {
+  const _SelectionActionBar({
+    required this.selectedCount,
+    required this.totalCount,
+    required this.visibleCount,
+    required this.allVisibleSelected,
+    required this.isFiltered,
+    required this.removing,
+    required this.onToggleSelectVisible,
+    required this.onInvertVisible,
+    required this.onCancel,
+    required this.onDeleteSelected,
+  });
+
+  final int selectedCount;
+  final int totalCount;
+  final int visibleCount;
+  final bool allVisibleSelected;
+  final bool isFiltered;
+  final bool removing;
+  final VoidCallback onToggleSelectVisible;
+  final VoidCallback onInvertVisible;
+  final VoidCallback onCancel;
+  final VoidCallback onDeleteSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final selectAllLabel = allVisibleSelected
+        ? '取消全选'
+        : (isFiltered ? '全选当前（$visibleCount）' : '全选');
+
+    return Card(
+      key: const ValueKey('numbers_selection_bar'),
+      color: colors.secondaryContainer.withValues(alpha: 0.45),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: colors.primary.withValues(alpha: 0.25)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.checklist_rtl, size: 18, color: colors.primary),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '已选 $selectedCount / $totalCount 个号码',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: removing ? null : onCancel,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  child: const Text('取消'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                OutlinedButton(
+                  onPressed:
+                      removing || visibleCount == 0 ? null : onToggleSelectVisible,
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  child: Text(selectAllLabel),
+                ),
+                OutlinedButton(
+                  onPressed: removing || visibleCount == 0 ? null : onInvertVisible,
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  child: const Text('反选'),
+                ),
+                FilledButton.icon(
+                  onPressed:
+                      removing || selectedCount == 0 ? null : onDeleteSelected,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: colors.error,
+                    foregroundColor: colors.onError,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  icon: const Icon(Icons.delete_outline, size: 16),
+                  label: Text('删除（$selectedCount）'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _AccountTile extends StatelessWidget {
   const _AccountTile({
     required this.account,
     required this.busy,
     required this.onTapDefault,
     required this.onAction,
+    this.selectionMode = false,
+    this.selected = false,
+    this.onToggleSelect,
+    this.onLongPress,
   });
 
   final CoreAccountState account;
   final bool busy;
   final VoidCallback onTapDefault;
   final ValueChanged<String> onAction;
+  final bool selectionMode;
+  final bool selected;
+  final VoidCallback? onToggleSelect;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -431,20 +910,37 @@ class _AccountTile extends StatelessWidget {
         : parts.join(' · ');
 
     return Card(
+      shape: selectionMode && selected
+          ? RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: colors.primary, width: 1.5),
+            )
+          : null,
+      color: selectionMode && selected
+          ? colors.primaryContainer.withValues(alpha: 0.25)
+          : null,
       child: ListTile(
-        onTap: busy || !account.enabled ? null : onTapDefault,
-        leading: CircleAvatar(
-          radius: 18,
-          backgroundColor: statusColor.withValues(alpha: 0.14),
-          child: Container(
-            width: 10,
-            height: 10,
-            decoration: BoxDecoration(
-              color: statusColor,
-              shape: BoxShape.circle,
-            ),
-          ),
-        ),
+        onTap: selectionMode
+            ? onToggleSelect
+            : (busy || !account.enabled ? null : onTapDefault),
+        onLongPress: onLongPress,
+        leading: selectionMode
+            ? Checkbox(
+                value: selected,
+                onChanged: busy ? null : (_) => onToggleSelect?.call(),
+              )
+            : CircleAvatar(
+                radius: 18,
+                backgroundColor: statusColor.withValues(alpha: 0.14),
+                child: Container(
+                  width: 10,
+                  height: 10,
+                  decoration: BoxDecoration(
+                    color: statusColor,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ),
         title: Row(
           children: [
             Flexible(
@@ -487,22 +983,38 @@ class _AccountTile extends StatelessWidget {
                 : colors.onSurfaceVariant,
           ),
         ),
-        trailing: PopupMenuButton<String>(
-          enabled: !busy,
-          onSelected: onAction,
-          itemBuilder: (context) => [
-            const PopupMenuItem(value: 'dial', child: Text('设为主叫并拨号')),
-            const PopupMenuItem(value: 'edit', child: Text('修改备注与分组')),
-            PopupMenuItem(
-              value: 'toggle',
-              child: Text(account.enabled ? '停用此号码' : '启用此号码'),
-            ),
-            PopupMenuItem(
-              value: 'remove',
-              child: Text('移除号码', style: TextStyle(color: colors.error)),
-            ),
-          ],
-        ),
+        trailing: selectionMode
+            ? Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: statusColor.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  statusText,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: statusColor,
+                  ),
+                ),
+              )
+            : PopupMenuButton<String>(
+                enabled: !busy,
+                onSelected: onAction,
+                itemBuilder: (context) => [
+                  const PopupMenuItem(value: 'dial', child: Text('设为主叫并拨号')),
+                  const PopupMenuItem(value: 'edit', child: Text('修改备注与分组')),
+                  PopupMenuItem(
+                    value: 'toggle',
+                    child: Text(account.enabled ? '停用此号码' : '启用此号码'),
+                  ),
+                  PopupMenuItem(
+                    value: 'remove',
+                    child: Text('移除号码', style: TextStyle(color: colors.error)),
+                  ),
+                ],
+              ),
       ),
     );
   }

@@ -136,18 +136,78 @@ class FakePhoneCore implements PhoneCore {
     List<SipAccountConfig> configs, {
     bool registerNow = true,
   }) async {
-    final candidate = List<CoreAccountState>.from(_accounts);
-    final indexByKey = <String, int>{
-      for (var i = 0; i < candidate.length; i++) candidate[i].accountKey: i,
-    };
+    final slots = List<CoreAccountState?>.from(_accounts);
+    final indexByKey = <String, int>{};
+    final indicesByPhone = <String, List<int>>{};
+    for (var i = 0; i < slots.length; i++) {
+      final acc = slots[i]!;
+      indexByKey[acc.accountKey] = i;
+      final phoneId = acc.phoneIdentity;
+      if (phoneId.isNotEmpty) {
+        indicesByPhone.putIfAbsent(phoneId, () => <int>[]).add(i);
+      }
+    }
+    var activeCount = slots.length;
+    var nextDefaultKey = _defaultAccountKey;
+
     for (final cfg in configs) {
       final key = cfg.accountKey;
-      final idx = indexByKey[key];
-      if (idx != null) {
-        final existing = candidate[idx];
-        final unchangedTransport = existing.registrarUri == cfg.registrarUri.trim() &&
+      final phoneId = cfg.phoneIdentity;
+      final matched = <int>[];
+      final exactIdx = indexByKey[key];
+      if (exactIdx != null && slots[exactIdx] != null) {
+        matched.add(exactIdx);
+      }
+      if (phoneId.isNotEmpty) {
+        final phoneMatches = indicesByPhone[phoneId];
+        if (phoneMatches != null) {
+          for (final idx in phoneMatches) {
+            if (slots[idx] != null && !matched.contains(idx)) {
+              matched.add(idx);
+            }
+          }
+        }
+      }
+
+      if (matched.isNotEmpty) {
+        final primaryIdx = matched.first;
+        final existing = slots[primaryIdx]!;
+        var wasDefault = false;
+        String fallbackLabel = '';
+        String fallbackGroup = defaultAccountGroup;
+        for (final idx in matched) {
+          final item = slots[idx]!;
+          if (item.isDefault || item.accountKey == nextDefaultKey) {
+            wasDefault = true;
+          }
+          if (fallbackLabel.isEmpty && item.label.trim().isNotEmpty) {
+            fallbackLabel = item.label.trim();
+          }
+          final normItemGroup = normalizeAccountGroup(item.group);
+          if (fallbackGroup == defaultAccountGroup &&
+              normItemGroup != defaultAccountGroup) {
+            fallbackGroup = normItemGroup;
+          }
+          indexByKey.remove(item.accountKey);
+          if (idx != primaryIdx) {
+            slots[idx] = null;
+            activeCount--;
+          }
+        }
+
+        final incomingGroup = normalizeAccountGroup(cfg.group);
+        final resolvedGroup =
+            (incomingGroup == defaultAccountGroup &&
+                    fallbackGroup != defaultAccountGroup)
+                ? fallbackGroup
+                : incomingGroup;
+        final unchangedTransport = existing.accountKey == key &&
+            existing.username == cfg.username.trim() &&
+            existing.domain == cfg.domain.trim() &&
+            existing.registrarUri == cfg.registrarUri.trim() &&
             existing.transport == cfg.transport.trim().toLowerCase() &&
             existing.srtp == cfg.srtp.trim().toLowerCase() &&
+            existing.multiplex == cfg.multiplex &&
             existing.enabled == cfg.enabled;
         final nextReg = !cfg.enabled
             ? CoreRegistration.unregistered
@@ -157,53 +217,77 @@ class FakePhoneCore implements PhoneCore {
                 : (registerNow
                     ? CoreRegistration.registered
                     : existing.registration);
-        candidate[idx] = existing.copyWith(
+        final updated = existing.copyWith(
+          accountKey: key,
+          username: cfg.username.trim(),
           authUsername: cfg.authUsername.trim(),
           phoneNumber: cfg.phoneNumber.trim().isNotEmpty
               ? cfg.phoneNumber.trim()
               : existing.phoneNumber,
+          domain: cfg.domain.trim(),
           realm: cfg.realm.trim(),
           registrarUri: cfg.registrarUri.trim(),
           transport: cfg.transport.trim().toLowerCase(),
           srtp: cfg.srtp.trim().toLowerCase(),
-          label: cfg.label.trim().isNotEmpty ? cfg.label.trim() : existing.label,
-          group: normalizeAccountGroup(cfg.group),
+          label: cfg.label.trim().isNotEmpty ? cfg.label.trim() : fallbackLabel,
+          group: resolvedGroup,
           enabled: cfg.enabled,
-          hasCredential: existing.hasCredential || _hasSecret(cfg),
+          isDefault: wasDefault,
+          hasCredential:
+              _hasSecret(cfg) || (existing.accountKey == key && existing.hasCredential),
           multiplex: cfg.multiplex,
           registration: nextReg,
           clearReason: true,
         );
+        slots[primaryIdx] = updated;
+        indexByKey[key] = primaryIdx;
+        final mergedPhoneId = updated.phoneIdentity;
+        if (mergedPhoneId.isNotEmpty) {
+          indicesByPhone[mergedPhoneId] = <int>[primaryIdx];
+        }
+        if (wasDefault) {
+          nextDefaultKey = key;
+        }
       } else {
-        candidate.add(
-          CoreAccountState(
-            accountKey: key,
-            username: cfg.username.trim(),
-            authUsername: cfg.authUsername.trim(),
-            phoneNumber: cfg.phoneNumber.trim(),
-            domain: cfg.domain.trim(),
-            realm: cfg.realm.trim(),
-            registrarUri: cfg.registrarUri.trim(),
-            transport: cfg.transport.trim().toLowerCase(),
-            srtp: cfg.srtp.trim().toLowerCase(),
-            label: cfg.label.trim(),
-            group: normalizeAccountGroup(cfg.group),
-            enabled: cfg.enabled,
-            isDefault: candidate.isEmpty,
-            hasCredential: _hasSecret(cfg),
-            multiplex: cfg.multiplex,
-            registration: (registerNow && cfg.enabled)
-                ? CoreRegistration.registered
-                : CoreRegistration.unregistered,
-          ),
+        final added = CoreAccountState(
+          accountKey: key,
+          username: cfg.username.trim(),
+          authUsername: cfg.authUsername.trim(),
+          phoneNumber: cfg.phoneNumber.trim(),
+          domain: cfg.domain.trim(),
+          realm: cfg.realm.trim(),
+          registrarUri: cfg.registrarUri.trim(),
+          transport: cfg.transport.trim().toLowerCase(),
+          srtp: cfg.srtp.trim().toLowerCase(),
+          label: cfg.label.trim(),
+          group: normalizeAccountGroup(cfg.group),
+          enabled: cfg.enabled,
+          isDefault: activeCount == 0,
+          hasCredential: _hasSecret(cfg),
+          multiplex: cfg.multiplex,
+          registration: (registerNow && cfg.enabled)
+              ? CoreRegistration.registered
+              : CoreRegistration.unregistered,
         );
-        indexByKey[key] = candidate.length - 1;
+        final newIdx = slots.length;
+        slots.add(added);
+        activeCount++;
+        indexByKey[key] = newIdx;
+        if (phoneId.isNotEmpty) {
+          indicesByPhone.putIfAbsent(phoneId, () => <int>[]).add(newIdx);
+        }
+        if (added.isDefault) {
+          nextDefaultKey = key;
+        }
       }
     }
+
+    final candidate = slots.nonNulls.toList();
     _ensureLiveTransportCapacity(candidate);
     _accounts
       ..clear()
       ..addAll(candidate);
+    _defaultAccountKey = nextDefaultKey;
     _normalizeDefault();
     _emitAccounts();
     _emitAggregateRegistration();
@@ -260,11 +344,39 @@ class FakePhoneCore implements PhoneCore {
 
   @override
   Future<void> removeAccount(String accountKey) async {
-    _accounts.removeWhere((a) => a.accountKey == accountKey);
-    if (_defaultAccountKey == accountKey) {
+    await removeAccounts([accountKey]);
+  }
+
+  @override
+  Future<List<CoreAccountState>> removeAccounts(List<String> accountKeys) async {
+    if (accountKeys.isEmpty) {
+      return List.unmodifiable(_accounts);
+    }
+    final keySet = accountKeys.toSet();
+    _accounts.removeWhere((a) => keySet.contains(a.accountKey));
+    if (_defaultAccountKey != null && keySet.contains(_defaultAccountKey)) {
       _defaultAccountKey = null;
     }
     _normalizeDefault();
+    _emitAccounts();
+    _emitAggregateRegistration();
+    return List.unmodifiable(_accounts);
+  }
+
+  /// Test helper: overwrite the registration status and optional reason of a
+  /// stored fake account and notify listeners.
+  void setAccountRegistration(
+    String accountKey,
+    CoreRegistration state, {
+    String? reason,
+  }) {
+    final idx = _accounts.indexWhere((a) => a.accountKey == accountKey);
+    if (idx < 0) return;
+    _accounts[idx] = _accounts[idx].copyWith(
+      registration: state,
+      reason: reason,
+      clearReason: reason == null,
+    );
     _emitAccounts();
     _emitAggregateRegistration();
   }

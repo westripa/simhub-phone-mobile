@@ -19,9 +19,9 @@ class PhoneCoreException implements Exception {
 ///
 /// Channel contract:
 /// - MethodChannel `simhub.phone/core`: loadAccounts, upsertAccounts,
-///   updateAccountMeta, setAccountEnabled, removeAccount, selectDefaultAccount,
-///   dial, answer, hangup, setMute, setHold, setAudioRoute, sendDtmf,
-///   scanQrCode, scanQrCodes, reportBatchScanStatus.
+///   updateAccountMeta, setAccountEnabled, removeAccount, removeAccounts,
+///   selectDefaultAccount, dial, answer, hangup, setMute, setHold,
+///   setAudioRoute, sendDtmf, scanQrCode, scanQrCodes, reportBatchScanStatus.
 /// - EventChannel `simhub.phone/events`: accounts, registration, call,
 ///   audioRoute, qr_scan_item.
 class NativePhoneCore implements PhoneCore {
@@ -154,6 +154,15 @@ class NativePhoneCore implements PhoneCore {
   @override
   Future<void> removeAccount(String accountKey) =>
       _invoke<void>('removeAccount', {'account_key': accountKey});
+
+  @override
+  Future<List<CoreAccountState>> removeAccounts(List<String> accountKeys) async {
+    _ensureListening();
+    final raw = await _invoke<List<Object?>>('removeAccounts', {
+      'account_keys': accountKeys,
+    });
+    return _decodeAndEmitAccounts(raw);
+  }
 
   @override
   Future<void> selectDefaultAccount(String accountKey) =>

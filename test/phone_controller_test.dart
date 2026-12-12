@@ -636,6 +636,178 @@ void main() {
     expect(controller.backgroundReadiness?.promptSuppressed, isTrue);
     expect(controller.backgroundReadiness?.shouldAutoPrompt, isFalse);
   });
+
+  test('re-scanning same phone numbers on a new domain replaces old entries without hitting 8-transport limit', () async {
+    final initial = [
+      for (var i = 0; i < maxLiveSipTransports; i++)
+        SipAccountConfig(
+          username: 'c_old_$i',
+          authUsername: 'c_old_$i',
+          phoneNumber: '+1555000800$i',
+          domain: 'old.sip.example',
+          registrarUri: 'sip:old.sip.example:5061;transport=tls',
+          ha1: '0123456789abcdef0123456789abcdef',
+          label: i == 2 ? '主客服线' : '',
+          group: i == 2 ? 'VIP组' : '默认分组',
+        ),
+    ];
+    final core = FakePhoneCore(initialAccounts: initial);
+    final controller = PhoneController(core: core, history: []);
+    addTearDown(controller.dispose);
+    await controller.start();
+
+    await controller.selectDefaultAccount('c_old_2@old.sip.example');
+    expect(controller.accounts, hasLength(maxLiveSipTransports));
+    expect(controller.defaultAccountKey, 'c_old_2@old.sip.example');
+
+    final summary = await controller.importProvisioningBatch(
+      ['https://prov.example.invalid/new-domain-device'],
+      urlFetcher: (url, {bool allowSelfSignedLan = false}) async {
+        final items = [
+          for (var i = 0; i < maxLiveSipTransports; i++)
+            '{"slot": $i, "sip_username": "d_new_01", "number": "+1555000800$i", "domain": "new.sip.example", "ha1": "fedcba9876543210fedcba9876543210", "multiplex": true}',
+          '{"slot": 8, "sip_username": "d_new_01", "number": "+15550008008", "domain": "new.sip.example", "ha1": "fedcba9876543210fedcba9876543210", "multiplex": true}',
+        ];
+        return parseProvisioningPayload('''
+{
+  "mode": "device",
+  "sip_proxy": "<sip:new.sip.example:5061;transport=tls>;lr",
+  "accounts": [${items.join(',')}]
+}
+''');
+      },
+    );
+
+    expect(summary.failures, isEmpty);
+    expect(summary.totalAccounts, 9);
+    expect(summary.updatedCount, 8);
+    expect(summary.addedCount, 1);
+    expect(controller.accounts, hasLength(9));
+    expect(
+      controller.accounts.every((a) => a.domain == 'new.sip.example' && a.username == 'd_new_01'),
+      isTrue,
+    );
+    expect(controller.defaultAccountKey, 'd_new_01@new.sip.example#+15550008002');
+    expect(controller.selectedLine.number, '+15550008002');
+    expect(controller.selectedLine.label, '主客服线');
+    expect(controller.selectedLine.group, 'VIP组');
+  });
+
+  test('batch account cleanup removes failed, selected, and all accounts safely while keeping history', () async {
+    final initial = [
+      const SipAccountConfig(
+        username: 'u_ok',
+        phoneNumber: '+15550009001',
+        domain: 'sip.example.test',
+        registrarUri: 'sip:sip.example.test:5061;transport=tls',
+        password: 'pw',
+      ),
+      const SipAccountConfig(
+        username: 'u_connecting',
+        phoneNumber: '+15550009002',
+        domain: 'sip.example.test',
+        registrarUri: 'sip:sip.example.test:5061;transport=tls',
+        password: 'pw',
+      ),
+      const SipAccountConfig(
+        username: 'u_disabled',
+        phoneNumber: '+15550009003',
+        domain: 'sip.example.test',
+        registrarUri: 'sip:sip.example.test:5061;transport=tls',
+        password: 'pw',
+        enabled: false,
+      ),
+      const SipAccountConfig(
+        username: 'u_failed',
+        phoneNumber: '+15550009004',
+        domain: 'old.example.test',
+        registrarUri: 'sip:old.example.test:5061;transport=tls',
+        password: 'pw',
+      ),
+      const SipAccountConfig(
+        username: 'u_nocred',
+        phoneNumber: '+15550009005',
+        domain: 'old.example.test',
+        registrarUri: 'sip:old.example.test:5061;transport=tls',
+      ),
+    ];
+    final core = FakePhoneCore(initialAccounts: initial);
+    final history = [
+      CallRecord(
+        id: 'hist-1',
+        peer: '10086',
+        direction: CallDirection.outgoing,
+        outcome: CallOutcome.completed,
+        startedAt: DateTime(2026, 12, 12, 10, 0),
+        lineLabel: '+15550009001',
+        duration: const Duration(seconds: 25),
+      ),
+    ];
+    final controller = PhoneController(core: core, history: history);
+    addTearDown(controller.dispose);
+    await controller.start();
+
+    core.setAccountRegistration('u_connecting@sip.example.test', CoreRegistration.registering);
+    core.setAccountRegistration(
+      'u_failed@old.example.test',
+      CoreRegistration.failed,
+      reason: '403 Forbidden',
+    );
+    core.setAccountRegistration(
+      'u_nocred@old.example.test',
+      CoreRegistration.unregistered,
+      reason: '缺少凭据',
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    expect(controller.failedCount, 2);
+    expect(
+      controller.failedAccounts.map((a) => a.accountKey),
+      unorderedEquals([
+        'u_failed@old.example.test',
+        'u_nocred@old.example.test',
+      ]),
+    );
+
+    // 1. Active call must block cleanup.
+    controller.setNumber('10086');
+    await controller.dial();
+    await expectLater(
+      controller.removeFailedAccounts(),
+      throwsA(isA<StateError>()),
+    );
+    await controller.hangup();
+
+    // 2. Clear failed accounts only: keeps online, connecting, and disabled.
+    final removedFailed = await controller.removeFailedAccounts();
+    expect(removedFailed, 2);
+    expect(
+      controller.accounts.map((a) => a.accountKey),
+      unorderedEquals([
+        'u_ok@sip.example.test',
+        'u_connecting@sip.example.test',
+        'u_disabled@sip.example.test',
+      ]),
+    );
+    expect(controller.failedCount, 0);
+
+    // 3. Remove selected (including current default): re-elects remaining default.
+    final removedSelected = await controller.removeAccounts([
+      'u_ok@sip.example.test',
+      'u_disabled@sip.example.test',
+    ]);
+    expect(removedSelected, 2);
+    expect(controller.accounts.map((a) => a.accountKey), ['u_connecting@sip.example.test']);
+    expect(controller.defaultAccountKey, 'u_connecting@sip.example.test');
+
+    // 4. Clear all: resets registration while preserving local call history.
+    final removedAll = await controller.removeAllAccounts();
+    expect(removedAll, 1);
+    expect(controller.accounts, isEmpty);
+    expect(controller.registration, CoreRegistration.unregistered);
+    expect(controller.history.length, greaterThanOrEqualTo(1));
+    expect(controller.history.any((r) => r.id == 'hist-1'), isTrue);
+  });
 }
 
 class _ReadinessFakePhoneCore extends FakePhoneCore {

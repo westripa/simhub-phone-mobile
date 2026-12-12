@@ -10,6 +10,7 @@ import 'package:phone/main.dart';
 import 'package:phone/screens/active_call_page.dart';
 import 'package:phone/screens/dialer_page.dart';
 import 'package:phone/screens/home_shell.dart';
+import 'package:phone/screens/numbers_page.dart';
 import 'package:phone/screens/provisioning_sheet.dart';
 import 'package:phone/state/phone_controller.dart';
 import 'package:phone/widgets/update_sheet.dart';
@@ -571,6 +572,95 @@ void main() {
       expect(find.textContaining('SIP/TLS 保活', findRichText: true), findsOneWidget);
       expect(find.textContaining('OPTIONS', findRichText: true), findsOneWidget);
       expect(find.textContaining('发布说明', findRichText: true), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'NumbersPage supports clear failed, multi-select remove, and clear all flows',
+    (tester) async {
+      _setPhoneViewport(tester);
+      final core = FakePhoneCore(
+        initialAccounts: const [
+          SipAccountConfig(
+            username: 'u1',
+            phoneNumber: '+15550007001',
+            domain: 'sip.example.test',
+            registrarUri: 'sip:sip.example.test:5061;transport=tls',
+            password: 'pw',
+          ),
+          SipAccountConfig(
+            username: 'u2',
+            phoneNumber: '+15550007002',
+            domain: 'sip.example.test',
+            registrarUri: 'sip:sip.example.test:5061;transport=tls',
+            password: 'pw',
+          ),
+          SipAccountConfig(
+            username: 'u3',
+            phoneNumber: '+15550007003',
+            domain: 'old.example.test',
+            registrarUri: 'sip:old.example.test:5061;transport=tls',
+            password: 'pw',
+          ),
+        ],
+      );
+      final controller = PhoneController(core: core, history: []);
+      addTearDown(controller.dispose);
+      await controller.start();
+      core.setAccountRegistration(
+        'u3@old.example.test',
+        CoreRegistration.failed,
+        reason: '403 Forbidden',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimatedBuilder(
+              animation: controller,
+              builder: (context, _) => NumbersPage(
+                controller: controller,
+                onDialWithNumber: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. Clear failed accounts via cleanup menu.
+      await tester.tap(find.byKey(const ValueKey('numbers_cleanup_menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('清除失效号码（1）'));
+      await tester.pumpAndSettle();
+      expect(find.text('清除失效号码'), findsNWidgets(2)); // dialog title + confirm btn
+      await tester.tap(find.widgetWithText(FilledButton, '清除失效号码'));
+      await tester.pumpAndSettle();
+      expect(controller.accounts, hasLength(2));
+      expect(find.text('+15550007003'), findsNothing);
+
+      // 2. Multi-select mode and remove one selected account.
+      await tester.tap(find.byKey(const ValueKey('numbers_cleanup_menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('多选清除'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('numbers_selection_bar')), findsOneWidget);
+      await tester.tap(find.text('+15550007002'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '删除（1）'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '确认清除'));
+      await tester.pumpAndSettle();
+      expect(controller.accounts.map((a) => a.displayNumber), ['+15550007001']);
+
+      // 3. Clear all remaining accounts.
+      await tester.tap(find.byKey(const ValueKey('numbers_cleanup_menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('清除全部号码（1）'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '确认全部清除'));
+      await tester.pumpAndSettle();
+      expect(controller.accounts, isEmpty);
     },
   );
 }

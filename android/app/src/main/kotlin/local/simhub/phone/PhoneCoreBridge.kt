@@ -100,6 +100,15 @@ class PhoneCoreBridge(
                     ensureCore().syncAccounts(stored, registerNow = false)
                     result.success(null)
                 }
+                "removeAccounts" -> {
+                    val ctx = requireContext()
+                    val keys = (call.argument<List<*>>("account_keys") ?: emptyList<Any>())
+                        .mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    val stored = PhoneAccountStore.removeMany(ctx, keys)
+                    val core = ensureCore()
+                    core.syncAccounts(stored, registerNow = false)
+                    result.success(core.accountsPayload())
+                }
                 "selectDefaultAccount" -> {
                     val ctx = requireContext()
                     val key = call.argument<String>("account_key").orEmpty()

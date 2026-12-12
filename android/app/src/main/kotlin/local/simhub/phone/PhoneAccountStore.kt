@@ -37,6 +37,9 @@ data class StoredSipAccount(
     val displayNumber: String
         get() = phoneNumber.ifBlank { username }
 
+    val phoneIdentity: String
+        get() = PhoneAccountStore.canonicalPhoneIdentity(phoneNumber, username)
+
     val hasCredential: Boolean
         get() = ha1.isNotBlank() || password.isNotBlank()
 
@@ -113,32 +116,113 @@ internal object PhoneAccountStore {
         loadLocked(context)
     }
 
+    private const val DEFAULT_GROUP = "默认分组"
+    private val phoneSeparatorRegex = Regex("""[\s\-()]+""")
+    private val phoneDigitsRegex = Regex("""^\+?(\d{7,15})$""")
+
+    internal fun canonicalPhoneIdentity(phoneNumber: String, username: String = ""): String {
+        val raw = phoneNumber.trim().ifEmpty { username.trim() }
+        if (raw.isEmpty()) return ""
+        val compact = raw.replace(phoneSeparatorRegex, "")
+        return phoneDigitsRegex.matchEntire(compact)?.groupValues?.get(1).orEmpty()
+    }
+
     fun upsert(context: Context, rawList: List<Map<*, *>>): List<StoredSipAccount> =
         synchronized(lock) {
-            val current = loadLocked(context).toMutableList()
-            val indexByKey = HashMap<String, Int>(current.size + rawList.size)
-            for (i in current.indices) {
-                indexByKey[current[i].accountKey] = i
+            val slots = loadLocked(context).mapTo(mutableListOf<StoredSipAccount?>()) { it }
+            val indexByKey = HashMap<String, Int>(slots.size + rawList.size)
+            val indicesByPhone = HashMap<String, MutableList<Int>>(slots.size + rawList.size)
+            for (i in slots.indices) {
+                val acc = slots[i] ?: continue
+                indexByKey[acc.accountKey] = i
+                val phoneId = acc.phoneIdentity
+                if (phoneId.isNotEmpty()) {
+                    indicesByPhone.getOrPut(phoneId) { mutableListOf() }.add(i)
+                }
             }
+            var activeCount = slots.size
+
             for (raw in rawList) {
                 val parsed = parseIncomingAccount(raw) ?: continue
-                val existingIdx = indexByKey[parsed.accountKey]
-                if (existingIdx != null) {
-                    val existing = current[existingIdx]
-                    val keepExistingSecret = !parsed.hasCredential && existing.hasCredential
-                    current[existingIdx] = parsed.copy(
+                val phoneId = parsed.phoneIdentity
+                val matched = mutableListOf<Int>()
+                val exactIdx = indexByKey[parsed.accountKey]
+                if (exactIdx != null && slots[exactIdx] != null) {
+                    matched.add(exactIdx)
+                }
+                if (phoneId.isNotEmpty()) {
+                    val phoneMatches = indicesByPhone[phoneId]
+                    if (phoneMatches != null) {
+                        for (idx in phoneMatches) {
+                            if (slots[idx] != null && !matched.contains(idx)) {
+                                matched.add(idx)
+                            }
+                        }
+                    }
+                }
+
+                if (matched.isNotEmpty()) {
+                    val primaryIdx = matched.first()
+                    val existing = slots[primaryIdx]!!
+                    var wasDefault = false
+                    var fallbackLabel = ""
+                    var fallbackGroup = DEFAULT_GROUP
+                    for (idx in matched) {
+                        val item = slots[idx]!!
+                        if (item.isDefault) {
+                            wasDefault = true
+                        }
+                        if (fallbackLabel.isEmpty() && item.label.isNotBlank()) {
+                            fallbackLabel = item.label.trim()
+                        }
+                        val itemGroup = item.group.trim().ifEmpty { DEFAULT_GROUP }
+                        if (fallbackGroup == DEFAULT_GROUP && itemGroup != DEFAULT_GROUP) {
+                            fallbackGroup = itemGroup
+                        }
+                        indexByKey.remove(item.accountKey)
+                        if (idx != primaryIdx) {
+                            slots[idx] = null
+                            activeCount--
+                        }
+                    }
+                    val keepExistingSecret =
+                        !parsed.hasCredential &&
+                            existing.accountKey == parsed.accountKey &&
+                            existing.hasCredential
+                    val incomingGroup = parsed.group.trim().ifEmpty { DEFAULT_GROUP }
+                    val resolvedGroup =
+                        if (incomingGroup == DEFAULT_GROUP && fallbackGroup != DEFAULT_GROUP) {
+                            fallbackGroup
+                        } else {
+                            incomingGroup
+                        }
+                    val merged = parsed.copy(
                         ha1 = if (keepExistingSecret) existing.ha1 else parsed.ha1,
                         password = if (keepExistingSecret) existing.password else parsed.password,
                         phoneNumber = parsed.phoneNumber.ifBlank { existing.phoneNumber },
-                        label = parsed.label.ifBlank { existing.label },
-                        isDefault = existing.isDefault,
+                        label = parsed.label.ifBlank { fallbackLabel },
+                        group = resolvedGroup,
+                        isDefault = wasDefault,
                     )
+                    slots[primaryIdx] = merged
+                    indexByKey[merged.accountKey] = primaryIdx
+                    val mergedPhoneId = merged.phoneIdentity
+                    if (mergedPhoneId.isNotEmpty()) {
+                        indicesByPhone[mergedPhoneId] = mutableListOf(primaryIdx)
+                    }
                 } else {
-                    current.add(parsed.copy(isDefault = current.isEmpty()))
-                    indexByKey[parsed.accountKey] = current.size - 1
+                    val added = parsed.copy(isDefault = activeCount == 0)
+                    val newIdx = slots.size
+                    slots.add(added)
+                    activeCount++
+                    indexByKey[added.accountKey] = newIdx
+                    if (phoneId.isNotEmpty()) {
+                        indicesByPhone.getOrPut(phoneId) { mutableListOf() }.add(newIdx)
+                    }
                 }
             }
-            val normalized = normalizeDefaults(current)
+
+            val normalized = normalizeDefaults(slots.filterNotNull())
             val projected = countLiveTransports(normalized)
             if (projected > MAX_LIVE_SIP_TRANSPORTS) {
                 throw SipCapacityExceededException(projected, MAX_LIVE_SIP_TRANSPORTS)
@@ -205,8 +289,17 @@ internal object PhoneAccountStore {
         }
 
     fun remove(context: Context, accountKey: String): List<StoredSipAccount> =
+        removeMany(context, listOf(accountKey))
+
+    fun removeMany(
+        context: Context,
+        accountKeys: Collection<String>,
+    ): List<StoredSipAccount> =
         synchronized(lock) {
-            val current = loadLocked(context).filterNot { it.accountKey == accountKey }
+            if (accountKeys.isEmpty()) return@synchronized loadLocked(context)
+            val keySet = accountKeys.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            if (keySet.isEmpty()) return@synchronized loadLocked(context)
+            val current = loadLocked(context).filterNot { keySet.contains(it.accountKey) }
             val normalized = normalizeDefaults(current)
             saveLocked(context, normalized)
             normalized
