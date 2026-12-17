@@ -214,9 +214,7 @@ class PhoneCallService : Service() {
                 localHangup -> "cancelled"
                 code == 486 || code == 603 -> "rejected"
                 reasonToken == "CARRIER_BUSY" || reasonToken == "CARRIER_CALL_REJECTED" -> "rejected"
-                code != null && code >= 400 -> "failed"
-                reasonToken != null -> "failed"
-                else -> "cancelled"
+                else -> "failed"
             }
             val durationMs = answeredAt?.let {
                 runCatching {
@@ -231,6 +229,7 @@ class PhoneCallService : Service() {
             val endReason = when {
                 outcome == "cancelled" && direction == "incoming" && completedElsewhere ->
                     "已在其他设备接听"
+                endEvent["dial_failure"] != null -> "未能发起呼叫（${endEvent["dial_failure"]}）"
                 midCallFailure || outcome == "rejected" || outcome == "failed" ->
                     describeBackgroundEndReason(reasonToken, q850, code)
                 else -> ""
@@ -250,6 +249,7 @@ class PhoneCallService : Service() {
                 if (riskLevel.isNotEmpty()) put("risk_level", riskLevel)
                 if (riskTag.isNotEmpty()) put("risk_tag", riskTag)
                 if (endReason.isNotEmpty()) put("end_reason", endReason)
+                endEvent["diagnostic"]?.let { put("diagnostic", it) }
             }
             val prefs = context.getSharedPreferences("simhub_phone", Context.MODE_PRIVATE)
             val existing = runCatching {

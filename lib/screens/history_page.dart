@@ -163,6 +163,11 @@ class _HistoryPageState extends State<HistoryPage> {
                                       ),
                                 ),
                               ),
+                            if (record.diagnostic case final detail?)
+                              SelectableText(
+                                detail,
+                                style: Theme.of(context).textTheme.labelSmall,
+                              ),
                           ],
                         ),
                         trailing: IconButton(

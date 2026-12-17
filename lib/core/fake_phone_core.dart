@@ -390,7 +390,7 @@ class FakePhoneCore implements PhoneCore {
   }
 
   @override
-  Future<void> dial(String number, {String? accountKey}) async {
+  Future<void> dial(String number, {String? accountKey, String? attemptId}) async {
     if (_call != null) throw StateError('a call is already active');
     final targetKey = accountKey ?? _defaultAccountKey;
     final slot = _accounts.cast<CoreAccountState?>().firstWhere(

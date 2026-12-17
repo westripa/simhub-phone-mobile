@@ -13,6 +13,7 @@ import local.simhub.phone.audio.DialpadFeedbackHelper
 import local.simhub.phone.audio.IncomingRingController
 import local.simhub.phone.audio.SoundSettingsStore
 import local.simhub.phone.push.PushWakeupCoordinator
+import local.simhub.phone.sip.OutgoingDial
 import local.simhub.phone.update.AppUpdateHelper
 
 /**
@@ -134,10 +135,8 @@ class PhoneCoreBridge(
                 "dial" -> {
                     val number = call.argument<String>("number").orEmpty()
                     val accountKey = call.argument<String>("account_key")
-                    if (!SimHubConnectionService.place(requireContext(), number, accountKey)) {
-                        requireCore().dial(number, accountKey)
-                    }
-                    result.success(null)
+                    val request = OutgoingDial(number, accountKey, call.argument("attempt_id"), result)
+                    SimHubConnectionService.place(requireContext(), request)
                 }
                 "answer" -> {
                     val ctx = requireContext()

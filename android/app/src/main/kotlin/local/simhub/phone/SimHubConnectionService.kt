@@ -15,6 +15,7 @@ import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
 import android.util.Log
 import local.simhub.phone.audio.IncomingRingController
+import local.simhub.phone.sip.OutgoingDial
 
 /**
  * Self-managed ConnectionService. Telecom uses it to treat the SIP call as a
@@ -28,7 +29,7 @@ class SimHubConnectionService : ConnectionService() {
         private const val ACCOUNT_ID = "simhub-phone"
         private const val EXTRA_CALL_ID = "simhub.call_id"
         private const val EXTRA_NUMBER = "simhub.number"
-        private const val EXTRA_ACCOUNT_KEY = "simhub.account_key"
+        private const val EXTRA_ATTEMPT = "simhub.dial_attempt"
 
         fun accountHandle(context: Context): PhoneAccountHandle =
             PhoneAccountHandle(
@@ -66,28 +67,30 @@ class SimHubConnectionService : ConnectionService() {
             }
         }
 
-        fun place(context: Context, number: String, accountKey: String? = null): Boolean {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
-            val telecom = context.getSystemService(TelecomManager::class.java) ?: return false
-            val callExtras = Bundle().apply {
-                putString(EXTRA_NUMBER, number)
-                if (!accountKey.isNullOrBlank()) {
-                    putString(EXTRA_ACCOUNT_KEY, accountKey)
+        internal fun place(context: Context, request: OutgoingDial) {
+            if (!request.begin(context)) return
+            val telecom = context.getSystemService(TelecomManager::class.java)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || telecom == null) {
+                OutgoingDial.take(request.id)?.dial()
+                return
+            }
+            try {
+                val extras = Bundle().apply {
+                    putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, accountHandle(context))
+                    putBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS, Bundle().apply {
+                        putString(EXTRA_ATTEMPT, request.id)
+                    })
                 }
-            }
-            val extras = Bundle().apply {
-                putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, accountHandle(context))
-                putBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS, callExtras)
-            }
-            return try {
-                telecom.placeCall(Uri.fromParts("tel", number, null), extras)
-                Log.i(TAG, "placed outgoing call through telecom")
-                true
+                telecom.placeCall(Uri.fromParts("tel", request.number, null), extras)
             } catch (error: Exception) {
-                Log.e(TAG, "placeCall failed", error)
-                false
+                OutgoingDial.reject(request.id)
             }
         }
+
+        private fun attemptId(request: ConnectionRequest): String? =
+            request.extras?.getString(EXTRA_ATTEMPT)
+                ?: request.extras?.getBundle(TelecomManager.EXTRA_OUTGOING_CALL_EXTRAS)?.getString(EXTRA_ATTEMPT)
+
     }
 
     override fun onCreateIncomingConnection(
@@ -112,17 +115,28 @@ class SimHubConnectionService : ConnectionService() {
         connectionManagerPhoneAccount: PhoneAccountHandle?,
         request: ConnectionRequest,
     ): Connection? {
-        val number = request.address?.schemeSpecificPart
-            ?: request.extras?.getString(EXTRA_NUMBER).orEmpty()
-        val accountKey = request.extras?.getString(EXTRA_ACCOUNT_KEY)
-        if (number.isBlank()) {
-            Log.e(TAG, "outgoing connection without destination")
+        // Never let a delayed or duplicate callback originate a second call.
+        val id = attemptId(request)
+        if (id == null) {
+            OutgoingDial.reject(null)
+            return null
+        }
+        val dial = OutgoingDial.take(id) ?: return null
+        if (request.address?.schemeSpecificPart.isNullOrBlank()) {
+            dial.fail("INVALID_DESTINATION")
+            return null
+        }
+        if (PhoneRuntime.hasLiveCall()) {
+            dial.fail("CALL_BUSY")
             return null
         }
         val connection = SimHubConnection("", request.address, incoming = false)
+        if (!dial.dial()) {
+            connection.markEnded(DisconnectCause.ERROR)
+            return connection
+        }
         PhoneRuntime.telecomConnection = connection
         PhoneRuntime.telecomCallId = null
-        connection.dial(number, accountKey)
         return connection
     }
 
@@ -130,7 +144,7 @@ class SimHubConnectionService : ConnectionService() {
         connectionManagerPhoneAccount: PhoneAccountHandle?,
         request: ConnectionRequest,
     ) {
-        Log.e(TAG, "outgoing connection failed")
+        OutgoingDial.reject(attemptId(request))
     }
 }
 
@@ -150,16 +164,6 @@ class SimHubConnection(
             setCallerDisplayName(address.schemeSpecificPart, TelecomManager.PRESENTATION_ALLOWED)
         }
         if (incoming) setRinging() else setDialing()
-    }
-
-    fun dial(number: String, accountKey: String? = null) {
-        try {
-            PhoneRuntime.core?.dial(number, accountKey)
-        } catch (error: Exception) {
-            Log.e("SimHubTelecom", "outgoing dial failed", error)
-            markEnded()
-            PhoneRuntime.onCoreEvent(mapOf("type" to "call", "call" to null, "reason" to error.message))
-        }
     }
 
     override fun onAnswer() {
@@ -250,10 +254,10 @@ class SimHubConnection(
         setAudioRoute(target)
     }
 
-    fun markEnded() {
+    fun markEnded(cause: Int = DisconnectCause.REMOTE) {
         PhoneRuntime.context?.let { IncomingRingController.stopRinging(it) }
         if (state == STATE_DISCONNECTED) return
-        setDisconnected(DisconnectCause(DisconnectCause.REMOTE))
+        setDisconnected(DisconnectCause(cause))
         destroy()
     }
 }

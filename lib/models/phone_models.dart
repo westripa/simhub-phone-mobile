@@ -57,6 +57,7 @@ class CallRecord {
     this.riskLevel,
     this.riskTag,
     this.endReason,
+    this.diagnostic,
   });
 
   final String id;
@@ -72,6 +73,7 @@ class CallRecord {
   final String? riskLevel;
   final String? riskTag;
   final String? endReason;
+  final String? diagnostic;
 
   Map<String, Object?> toJson() => {
         'id': id,
@@ -88,6 +90,7 @@ class CallRecord {
           'transfer_reason': transferReason,
         if (riskLevel != null && riskLevel!.isNotEmpty) 'risk_level': riskLevel,
         if (riskTag != null && riskTag!.isNotEmpty) 'risk_tag': riskTag,
+        'diagnostic': ?diagnostic,
         if (endReason != null && endReason!.isNotEmpty) 'end_reason': endReason,
       };
 
@@ -119,6 +122,7 @@ class CallRecord {
       riskLevel: _optionalString(map['risk_level']),
       riskTag: _optionalString(map['risk_tag']),
       endReason: _optionalString(map['end_reason']),
+      diagnostic: _optionalString(map['diagnostic']),
     );
   }
 }

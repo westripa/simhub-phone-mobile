@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
 import '../core/call_history_store.dart';
 import '../core/debug_sip_config.dart';
 import '../core/fake_phone_core.dart';
+import '../core/native_phone_core.dart';
 import '../core/phone_core.dart';
 import '../core/provisioning.dart';
 import '../models/phone_models.dart';
@@ -17,12 +19,14 @@ class CallBannerNotice {
     required this.title,
     required this.message,
     this.isWarning = false,
+    this.diagnostic,
   });
 
   final String peer;
   final String title;
   final String message;
   final bool isWarning;
+  final String? diagnostic;
 }
 
 const _demoLine = PhoneLine(
@@ -123,6 +127,11 @@ class PhoneController extends ChangeNotifier {
   bool ringSilenced = false;
   bool ringtonePreviewPlaying = false;
 
+  CoreCall? _pendingDial;
+  String? _outgoingAttemptId;
+  Timer? _dialTimer;
+  bool get startingCall => _pendingDial != null;
+
   CallEndInfo? _pendingEndInfo;
   bool _started = false;
   bool _disposed = false;
@@ -184,6 +193,7 @@ class PhoneController extends ChangeNotifier {
   bool get canDial =>
       _started &&
       call == null &&
+      !startingCall &&
       number.trim().isNotEmpty &&
       selectedLine.canDial &&
       registration == CoreRegistration.registered;
@@ -712,6 +722,7 @@ class PhoneController extends ChangeNotifier {
   }
 
   void appendDigit(String digit) {
+    if (startingCall) return;
     if (call != null || number.length >= 20) return;
     if (callNotice != null) callNotice = null;
     number += digit;
@@ -720,6 +731,7 @@ class PhoneController extends ChangeNotifier {
   }
 
   void backspace() {
+    if (startingCall) return;
     if (number.isEmpty) return;
     number = number.substring(0, number.length - 1);
     unawaited(_core.triggerHaptic('key').catchError((_) {}));
@@ -727,6 +739,7 @@ class PhoneController extends ChangeNotifier {
   }
 
   void clearNumber() {
+    if (startingCall) return;
     if (number.isEmpty) return;
     number = '';
     unawaited(_core.triggerHaptic('action').catchError((_) {}));
@@ -734,6 +747,7 @@ class PhoneController extends ChangeNotifier {
   }
 
   void setNumber(String value) {
+    if (startingCall) return;
     number = value;
     notifyListeners();
   }
@@ -741,26 +755,60 @@ class PhoneController extends ChangeNotifier {
   Future<void> dial() async {
     if (!canDial) return;
     unawaited(refreshBackgroundReadiness());
-    final target = number.trim();
-    number = '';
+    final random = Random.secure();
+    final attempt = CoreCall(
+      id: List.generate(
+        8,
+        (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+      ).join(),
+      peer: number.trim(),
+      direction: CallDirection.outgoing,
+      phase: CallPhase.dialing,
+      lineLabel: selectedLine.label,
+      ownNumber: selectedLine.number,
+      accountKey: defaultAccountKey ?? '',
+      startedAt: DateTime.now(),
+    );
+    _pendingDial = attempt;
+    _pendingEndInfo = null;
     callNotice = null;
+    // This covers a lost method reply or event, never ringing or connected calls.
+    _dialTimer = Timer(const Duration(seconds: 15), () {
+      _failDial(attempt, 'DIAL_TIMEOUT');
+    });
     unawaited(_core.triggerHaptic('action').catchError((_) {}));
     notifyListeners();
     try {
       await _activeCore.dial(
-        target,
+        attempt.peer,
         accountKey: demoMode ? null : defaultAccountKey,
+        attemptId: attempt.id,
       );
     } catch (error) {
-      number = target;
-      callNotice = CallBannerNotice(
-        peer: target,
-        title: '无法发起呼叫',
-        message: '$error',
-      );
-      notifyListeners();
+      if (error is PhoneCoreException) {
+        _failDial(attempt, error.code, nativeStatus: error.nativeStatus);
+      } else {
+        _failDial(attempt, 'DIAL_FAILED');
+      }
       rethrow;
     }
+  }
+
+  void _finishDial() {
+    _dialTimer?.cancel();
+    _dialTimer = null;
+    _pendingDial = null;
+  }
+
+  void _failDial(CoreCall attempt, String code, {int? nativeStatus}) {
+    if (!identical(_pendingDial, attempt)) return;
+    _finishDial();
+    _record(
+      attempt,
+      CallEndInfo(failureCode: code, nativeStatus: nativeStatus),
+      attemptId: attempt.id,
+    );
+    notifyListeners();
   }
 
   void simulateIncoming({
@@ -897,6 +945,22 @@ class PhoneController extends ChangeNotifier {
 
   void _onCallChanged(CoreCall? next) {
     final previous = call;
+    final attempt = _pendingDial;
+    if (next == null) {
+      final info = _pendingEndInfo;
+      _pendingEndInfo = null;
+      if (previous != null) {
+        _record(previous, info, attemptId: _outgoingAttemptId);
+        _outgoingAttemptId = null;
+      } else if (attempt != null && info != null) {
+        _finishDial();
+        _record(attempt, info, attemptId: attempt.id);
+      }
+    } else if (attempt != null && !next.isIncoming) {
+      _outgoingAttemptId = attempt.id;
+      _finishDial();
+      number = '';
+    }
     call = next;
     final enteringIncoming =
         next?.phase == CallPhase.incoming && previous?.phase != CallPhase.incoming;
@@ -936,21 +1000,27 @@ class PhoneController extends ChangeNotifier {
     if (previous != null && next == null) {
       audioRoute = AudioRoute.earpiece;
       unawaited(_core.triggerHaptic('call_ended').catchError((_) {}));
-      _record(previous);
     }
     notifyListeners();
   }
 
-  void _record(CoreCall finished) {
-    final endInfo = _pendingEndInfo;
-    _pendingEndInfo = null;
+  void _record(CoreCall finished, CallEndInfo? endInfo, {String? attemptId}) {
     final summary = describeCallEnd(finished: finished, info: endInfo);
+    final failed = summary.outcome == CallOutcome.failed ||
+        summary.outcome == CallOutcome.rejected;
+    final diagnostic = failed && attemptId != null && !finished.isIncoming
+        ? dialDiagnostic(attemptId, endInfo)
+        : null;
+    if (!finished.isIncoming && finished.answeredAt == null && failed) {
+      number = finished.peer;
+    }
     if (summary.noticeTitle != null && summary.noticeMessage != null) {
       callNotice = CallBannerNotice(
         peer: finished.peer,
         title: summary.noticeTitle!,
         message: summary.noticeMessage!,
         isWarning: summary.isWarning,
+        diagnostic: diagnostic,
       );
     }
 
@@ -974,6 +1044,7 @@ class PhoneController extends ChangeNotifier {
         riskLevel: finished.riskLevel,
         riskTag: finished.riskTag,
         endReason: summary.recordReason ?? summary.noticeMessage,
+        diagnostic: diagnostic,
       ),
     );
     if (history.length > 200) history.removeRange(200, history.length);
@@ -983,6 +1054,7 @@ class PhoneController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _finishDial();
     unawaited(_core.stopRingtonePreview().catchError((_) {}));
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());

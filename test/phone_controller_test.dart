@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:phone/core/call_history_store.dart';
 import 'package:phone/core/fake_phone_core.dart';
@@ -40,7 +42,102 @@ SipAccountConfig _sampleAccount({
   );
 }
 
+class _PendingDialCore extends FakePhoneCore {
+  _PendingDialCore() : super(initialAccounts: [_sampleAccount(username: 'test')]);
+
+  final accepted = Completer<void>();
+  final ends = StreamController<CallEndInfo>.broadcast(sync: true);
+  final states = StreamController<CoreCall?>.broadcast(sync: true);
+
+  @override
+  Stream<CallEndInfo> get callEnded => ends.stream;
+
+  @override
+  Stream<CoreCall?> get calls => states.stream;
+
+  @override
+  Future<void> dial(String number, {String? accountKey, String? attemptId}) => accepted.future;
+
+  @override
+  Future<void> dispose() async {
+    await ends.close();
+    await states.close();
+    await super.dispose();
+  }
+}
+
 void main() {
+  test('dial feedback: Telecom refusal preserves the target and records one safe failure', () async {
+    final core = _PendingDialCore();
+    final store = _MemoryHistoryStore();
+    final phone = PhoneController(core: core, historyStore: store, history: []);
+    addTearDown(phone.dispose);
+    await phone.start();
+    phone.setNumber('+1234');
+    final result = phone.dial();
+    expect(phone.canDial, isFalse);
+    core.accepted.completeError(const PhoneCoreException('TELECOM_REJECTED', 'private detail'));
+    await expectLater(result, throwsA(isA<PhoneCoreException>()));
+    expect(phone.number, '+1234');
+    expect(phone.callNotice?.message, contains('系统'));
+    expect(phone.callNotice?.message, isNot(contains('private detail')));
+    expect(store.saved.single.outcome, CallOutcome.failed);
+    final restored = CallRecord.fromJson(store.saved.single.toJson());
+    expect(restored.diagnostic, matches(r'^TELECOM_REJECTED · [a-f0-9]{16}$'));
+    expect(restored.diagnostic, phone.callNotice?.diagnostic);
+    expect(phone.canDial, isTrue);
+  });
+
+  test('dial feedback: an end before the first state survives a duplicate callback', () async {
+    final core = _PendingDialCore();
+    final phone = PhoneController(core: core, history: []);
+    addTearDown(phone.dispose);
+    await phone.start();
+    phone.setNumber('+1234');
+    core.accepted.complete();
+    await phone.dial();
+    for (var i = 0; i < 2; i++) {
+      core.ends.add(const CallEndInfo(code: 486));
+      core.states.add(null);
+    }
+    expect(phone.number, '+1234');
+    expect(phone.history.single.outcome, CallOutcome.rejected);
+    expect(phone.callNotice?.title, contains('正忙'));
+  });
+
+  testWidgets('dial feedback: no callback times out and cannot erase newly typed digits', (tester) async {
+    final core = _PendingDialCore();
+    final phone = PhoneController(core: core, history: []);
+    addTearDown(phone.dispose);
+    await phone.start();
+    phone.setNumber('+1234');
+    core.accepted.complete();
+    await phone.dial();
+    expect(phone.number, '+1234');
+    expect(phone.canDial, isFalse);
+    await tester.pump(const Duration(seconds: 16));
+    expect(phone.history.single.outcome, CallOutcome.failed);
+    expect(phone.callNotice?.message, contains('超时'));
+    expect(phone.canDial, isTrue);
+    phone.setNumber('4321');
+    core.states.add(null);
+    expect(phone.number, '4321');
+    expect(phone.history, hasLength(1));
+  });
+
+  test('dial feedback: a non-local end without a SIP status is not a cancellation', () async {
+    final core = FakePhoneCore(initialAccounts: [_sampleAccount(username: 'test')]);
+    final phone = PhoneController(core: core, history: []);
+    addTearDown(phone.dispose);
+    await phone.start();
+    phone.setNumber('+1234');
+    await phone.dial();
+    core.simulateRemoteEnd(code: 0, reason: 'private detail');
+    expect(phone.history.single.outcome, CallOutcome.failed);
+    expect(phone.callNotice?.message, isNot(contains('private detail')));
+    expect(phone.number, '+1234');
+  });
+
   test('fresh controller with no accounts prompts binding and disables dialing', () async {
     final controller = PhoneController(history: []);
     await controller.start();

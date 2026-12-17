@@ -6,7 +6,9 @@ import '../models/sound_settings.dart';
 import 'phone_core.dart';
 
 class PhoneCoreException implements Exception {
-  const PhoneCoreException(this.code, this.message);
+  const PhoneCoreException(this.code, this.message, {this.nativeStatus});
+
+  final int? nativeStatus;
 
   final String code;
   final String message;
@@ -169,8 +171,9 @@ class NativePhoneCore implements PhoneCore {
       _invoke<void>('selectDefaultAccount', {'account_key': accountKey});
 
   @override
-  Future<void> dial(String number, {String? accountKey}) =>
+  Future<void> dial(String number, {String? accountKey, String? attemptId}) =>
       _invoke<void>('dial', {
+        'attempt_id': ?attemptId,
         'number': number,
         if (accountKey != null && accountKey.isNotEmpty) 'account_key': accountKey,
       });
@@ -381,7 +384,11 @@ class NativePhoneCore implements PhoneCore {
     try {
       return await _method.invokeMethod<T>(method, arguments);
     } on PlatformException catch (error) {
-      throw PhoneCoreException(error.code, error.message ?? 'native core error');
+      throw PhoneCoreException(
+        error.code,
+        error.message ?? 'native core error',
+        nativeStatus: error.details is int ? error.details as int : null,
+      );
     } on MissingPluginException {
       throw const PhoneCoreException(
         'NOT_IMPLEMENTED',

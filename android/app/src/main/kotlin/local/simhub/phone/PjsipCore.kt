@@ -1,6 +1,7 @@
 package local.simhub.phone
 
 import android.os.Handler
+import local.simhub.phone.sip.DialFailure
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
@@ -749,10 +750,10 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : local.simh
     override fun dial(number: String, accountKey: String?) {
         ensurePjThread("caller")
         synchronized(callLock) {
-            if (activeCall != null) error("当前已有通话正在进行")
+            if (activeCall != null) throw DialFailure("CALL_BUSY")
         }
         val (cfg, targetAccount) = selectDialAccount(accountKey)
-            ?: error("没有可用的已注册 SIP 号码")
+            ?: throw DialFailure("NO_ACCOUNT")
         val cleanTarget = number.trim()
         val destination = if (cleanTarget.startsWith("sip:")) {
             cleanTarget
@@ -770,36 +771,28 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : local.simh
             lineLabel = cfg.label.ifBlank { cfg.displayNumber }
         }
         synchronized(callLock) {
-            if (activeCall != null) error("当前已有通话正在进行")
+            if (activeCall != null) throw DialFailure("CALL_BUSY")
             activeCall = call
         }
-        val param = CallOpParam(true)
-        if (cfg.multiplex && cfg.phoneNumber.isNotBlank()) {
-            val fromHdr = SipHeader().apply {
-                hName = "X-SimHub-From-Number"
-                hValue = cfg.phoneNumber.trim()
-            }
-            val headers = param.txOption.headers ?: SipHeaderVector()
-            headers.add(fromHdr)
-            param.txOption.headers = headers
-        }
         try {
+            val param = CallOpParam(true)
+            if (cfg.multiplex && cfg.phoneNumber.isNotBlank()) {
+                val fromHdr = SipHeader().apply {
+                    hName = "X-SimHub-From-Number"
+                    hValue = cfg.phoneNumber.trim()
+                }
+                val headers = param.txOption.headers ?: SipHeaderVector()
+                headers.add(fromHdr)
+                param.txOption.headers = headers
+            }
             call.makeCall(destination, param)
         } catch (error: Exception) {
-            Log.e("PjsipCore", "makeCall failed: ${error.message}")
             synchronized(callLock) {
                 call.disconnected = true
                 if (activeCall?.callUid == call.callUid) activeCall = null
             }
             resetCallAudioState()
-            emit(
-                mapOf(
-                    "type" to "call",
-                    "call" to null,
-                    "reason" to error.message,
-                    "local_hangup" to false,
-                ),
-            )
+            // The placement reply owns pre-call failures. Do not send a second, anonymous end event.
             runCatching { call.delete() }
             throw error
         }
@@ -874,9 +867,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : local.simh
             }
         }
         if (!cleared) return
-        if (reasonsSnapshot.isNotEmpty()) {
-            Log.i("PjsipCore", "call ${call.callUid.take(8)} end reasons=${reasonsSnapshot.joinToString(" | ")}")
-        }
+        Log.i("PjsipCore", "call ${call.callUid.take(8)} end status=$code local=$localHangup ringing=$hadRinging")
         resetCallAudioState()
         val payload = mutableMapOf<String, Any?>(
             "type" to "call",
@@ -1314,7 +1305,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : local.simh
         if (endpoint != null) return
         val ep = PjsipEndpoint(this)
         val epConfig = EpConfig()
-        epConfig.uaConfig.userAgent = "SimHub Phone"
+        epConfig.uaConfig.userAgent = "SimHub Phone/${BuildConfig.VERSION_NAME} (Android PJSIP)"
         // Disable PJSIP silence suppression so utterance onsets are never clipped and AI/VoLTE cloud VAD sees continuous frames.
         epConfig.medConfig.noVad = true
         epConfig.logConfig.level = 3
@@ -1485,7 +1476,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : local.simh
             return acc to managed
         }
         if (!accountKey.isNullOrBlank()) {
-            resolveRegistered(storedOrder.firstOrNull { it.accountKey == accountKey })?.let { return it }
+            return resolveRegistered(storedOrder.firstOrNull { it.accountKey == accountKey })
         }
         resolveRegistered(storedOrder.firstOrNull { it.isDefault })?.let { return it }
         for (acc in storedOrder) {

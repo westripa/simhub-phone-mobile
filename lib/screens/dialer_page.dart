@@ -54,7 +54,9 @@ class DialerPage extends StatelessWidget {
                   child: _CallerPill(
                     controller: controller,
                     line: line,
-                    onTap: controller.needsBinding
+                    onTap: controller.startingCall
+                        ? null
+                        : controller.needsBinding
                         ? () => showProvisioningSheet(context, controller)
                         : () => showLinePicker(
                               context,
@@ -144,11 +146,9 @@ class DialerPage extends StatelessWidget {
           if (controller.callNotice != null) ...[
             _CallNoticeCard(
               notice: controller.callNotice!,
-              onRedial: () {
-                final target = controller.callNotice!.peer;
-                controller.dismissCallNotice();
-                controller.setNumber(target);
-              },
+              onRedial: controller.canDial && controller.number == controller.callNotice!.peer
+                  ? () => controller.dial().catchError((_) {})
+                  : null,
               onDismiss: controller.dismissCallNotice,
             ),
             const SizedBox(height: 12),
@@ -227,9 +227,11 @@ class DialerPage extends StatelessWidget {
                     : null,
                 icon: const Icon(Icons.call),
                 label: Text(
-                  controller.needsBinding
-                      ? '请先绑定号码'
-                      : (!line.canDial ? '线路不可用' : '呼叫'),
+                  controller.startingCall
+                      ? '正在发起呼叫…'
+                      : controller.needsBinding
+                          ? '请先绑定号码'
+                          : (!line.canDial ? '线路不可用' : '呼叫'),
                 ),
               ),
             ),
@@ -353,7 +355,7 @@ class _CallerPill extends StatelessWidget {
 
   final PhoneController controller;
   final PhoneLine line;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -534,6 +536,11 @@ class _CallNoticeCard extends StatelessWidget {
                     ),
                   ),
                 ],
+                if (notice.diagnostic case final detail?)
+                  SelectableText(
+                    detail,
+                    style: textTheme.labelSmall?.copyWith(color: foregroundColor),
+                  ),
               ],
             ),
           ),

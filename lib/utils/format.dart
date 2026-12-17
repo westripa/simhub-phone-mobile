@@ -1,6 +1,33 @@
 import '../core/phone_core.dart';
 import '../models/phone_models.dart';
 
+const _dialMessages = <String, String>{
+  'TELECOM_REJECTED': '系统未允许发起呼叫，请检查是否已有其他通话或通话权限受限。',
+  'TELECOM_TIMEOUT': '系统建立呼叫超时，请检查通话权限后重试。',
+  'DIAL_TIMEOUT': '等待呼叫状态超时，请先确认手机没有正在进行的通话。',
+  'NO_ACCOUNT': '所选线路尚未注册，请等待线路上线或切换线路。',
+  'CALL_BUSY': '已有通话或拨号请求，请结束后再拨。',
+  'CORE_UNAVAILABLE': '通话服务尚未就绪，请稍后重试。',
+  'INVALID_DESTINATION': '系统没有收到有效的被叫号码，请检查号码后重试。',
+  'NETWORK_OFFLINE': '手机当前没有网络连接，请联网后再拨。',
+  'PJSIP_ERROR': '通话引擎未能发起呼叫，请检查网络和线路注册状态。',
+};
+
+/// Only locally generated IDs, known failure codes and bounded SIP statuses.
+String dialDiagnostic(String attemptId, CallEndInfo? info) {
+  final sip = info?.code;
+  final code = _dialMessages.containsKey(info?.failureCode)
+      ? info!.failureCode!
+      : sip != null && sip >= 300 && sip <= 699
+          ? 'SIP $sip'
+          : 'NO_STATUS';
+  final status = info?.nativeStatus;
+  if (code == 'PJSIP_ERROR' && status != null && status >= 10000 && status <= 999999) {
+    return 'PJSIP $status · $attemptId';
+  }
+  return '$code · $attemptId';
+}
+
 String formatDuration(Duration duration) {
   final totalSeconds = duration.inSeconds;
   final hours = totalSeconds ~/ 3600;
@@ -493,7 +520,7 @@ String? formatRegistrationError(String? raw) {
     final upstreamMatch = _upstreamSipRe.firstMatch(token);
     if (upstreamMatch != null) {
       final upstreamCode = int.tryParse(upstreamMatch.group(1)!);
-      if (upstreamCode != null) {
+      if (upstreamCode != null && upstreamCode >= 300 && upstreamCode <= 699) {
         return _describeBySipCode(upstreamCode, peer: finished.peer, phase: finished.phase);
       }
     }
@@ -544,15 +571,19 @@ String? formatRegistrationError(String? raw) {
     }
   }
 
-  if (code != null) {
+  if (code != null && code >= 300 && code <= 699) {
     return _describeBySipCode(code, peer: finished.peer, phase: finished.phase);
   }
 
+  // Only an explicit local hangup above means the caller cancelled.
+  // Never copy native exception text or a SIP URI to the banner/history.
+  final message = _dialMessages[info?.failureCode] ??
+      '呼叫在接通前中断，未收到明确的失败原因，请检查网络和线路状态。';
   return (
-    outcome: CallOutcome.cancelled,
-    noticeTitle: null,
-    noticeMessage: null,
-    recordReason: null,
+    outcome: CallOutcome.failed,
+    noticeTitle: '无法发起呼叫',
+    noticeMessage: message,
+    recordReason: message,
     isWarning: false,
   );
 }
@@ -677,20 +708,12 @@ String? formatRegistrationError(String? raw) {
             recordReason: '当前线路忙或网关暂时不可用，请稍后再试。',
             isWarning: false,
           ),
-    _ => code >= 400
-        ? (
-            outcome: CallOutcome.failed,
-            noticeTitle: '未能接通',
-            noticeMessage: '呼叫未成功（状态码 $code），不会自动重拨。',
-            recordReason: '呼叫未成功（状态码 $code），不会自动重拨。',
-            isWarning: false,
-          )
-        : (
-            outcome: CallOutcome.cancelled,
-            noticeTitle: null,
-            noticeMessage: null,
-            recordReason: null,
-            isWarning: false,
-          ),
+    _ => (
+        outcome: CallOutcome.failed,
+        noticeTitle: '未能接通',
+        noticeMessage: '呼叫未成功（状态码 $code），不会自动重拨。',
+        recordReason: '呼叫未成功（状态码 $code），不会自动重拨。',
+        isWarning: false,
+      ),
   };
 }

@@ -457,12 +457,16 @@ class CoreCall {
 
 class CallEndInfo {
   const CallEndInfo({
+    this.failureCode,
+    this.nativeStatus,
     this.code,
     this.reason,
     this.sipReasons = const [],
     this.localHangup = false,
   });
 
+  final String? failureCode;
+  final int? nativeStatus;
   final int? code;
   final String? reason;
   final List<String> sipReasons;
@@ -580,7 +584,7 @@ abstract class PhoneCore {
   }
   Future<void> selectDefaultAccount(String accountKey);
 
-  Future<void> dial(String number, {String? accountKey});
+  Future<void> dial(String number, {String? accountKey, String? attemptId});
   Future<void> answer(String callId);
   Future<void> hangup(String callId);
   Future<void> setMute(bool muted);
