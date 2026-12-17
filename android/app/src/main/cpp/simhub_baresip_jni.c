@@ -1,0 +1,964 @@
+#include <android/log.h>
+#include <ctype.h>
+#include <jni.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <re.h>
+#include <baresip.h>
+
+#define LOG_TAG "BaresipNative"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+static JavaVM *g_jvm = NULL;
+static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
+static atomic_bool g_running = false;
+static pthread_t g_re_thread;
+static bool g_re_thread_started = false;
+
+static jobject g_callback = NULL;
+static jmethodID g_mid_on_ua_event = NULL;
+static jmethodID g_mid_on_incoming_invite = NULL;
+static jmethodID g_mid_on_call_reasons = NULL;
+static jmethodID g_mid_on_call_event = NULL;
+static jmethodID g_mid_on_options_result = NULL;
+
+static void android_log_handler(uint32_t level, const char *msg) {
+    if (!msg || !msg[0]) return;
+    int prio = ANDROID_LOG_INFO;
+    if (level >= LEVEL_ERROR) {
+        prio = ANDROID_LOG_ERROR;
+    } else if (level >= LEVEL_WARN) {
+        prio = ANDROID_LOG_WARN;
+    } else if (level == LEVEL_DEBUG) {
+        prio = ANDROID_LOG_DEBUG;
+    }
+    __android_log_print(prio, "Baresip", "%s", msg);
+}
+
+static struct log g_android_log = {
+    .h = android_log_handler,
+};
+
+static JNIEnv *attach_jni_env(bool *did_attach) {
+    *did_attach = false;
+    if (!g_jvm) return NULL;
+    JNIEnv *env = NULL;
+    jint rc = (*g_jvm)->GetEnv(g_jvm, (void **)&env, JNI_VERSION_1_6);
+    if (rc == JNI_OK) {
+        return env;
+    }
+    if (rc == JNI_EDETACHED) {
+        if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) == JNI_OK) {
+            *did_attach = true;
+            return env;
+        }
+    }
+    return NULL;
+}
+
+static void detach_jni_env(bool did_attach) {
+    if (did_attach && g_jvm) {
+        (*g_jvm)->DetachCurrentThread(g_jvm);
+    }
+}
+
+static jstring safe_new_jstring(JNIEnv *env, const char *s) {
+    return (*env)->NewStringUTF(env, s ? s : "");
+}
+
+/*
+ * Handle validation helpers — MUST be called while holding re_thread_enter().
+ * Prevents Use-After-Free when Kotlin sends commands for a UA or call that
+ * baresip concurrently closed and freed on the re_main thread.
+ */
+static struct ua *find_live_ua(jlong uaPtr) {
+    if (uaPtr == 0) return NULL;
+    const void *target = (const void *)(uintptr_t)uaPtr;
+    struct le *le;
+    for (le = list_head(uag_list()); le != NULL; le = le->next) {
+        if (le->data == target) {
+            return (struct ua *)le->data;
+        }
+    }
+    return NULL;
+}
+
+static struct call *find_live_call(jlong uaPtr, jlong callPtr, struct ua **out_ua) {
+    if (callPtr == 0) return NULL;
+    const void *target = (const void *)(uintptr_t)callPtr;
+    struct ua *ua = find_live_ua(uaPtr);
+    if (ua != NULL) {
+        struct le *cle;
+        for (cle = list_head(ua_calls(ua)); cle != NULL; cle = cle->next) {
+            if (cle->data == target) {
+                if (out_ua) *out_ua = ua;
+                return (struct call *)cle->data;
+            }
+        }
+    }
+    struct le *ule;
+    for (ule = list_head(uag_list()); ule != NULL; ule = ule->next) {
+        struct ua *u = (struct ua *)ule->data;
+        struct le *cle;
+        for (cle = list_head(ua_calls(u)); cle != NULL; cle = cle->next) {
+            if (cle->data == target) {
+                if (out_ua) *out_ua = u;
+                return (struct call *)cle->data;
+            }
+        }
+    }
+    return NULL;
+}
+
+struct hdr_pack_ctx {
+    char *buf;
+    size_t cap;
+    size_t len;
+};
+
+static void pack_append_line(struct hdr_pack_ctx *ctx, const char *name, const struct pl *val) {
+    if (!ctx || !name || !val || !val->p || val->l == 0) return;
+    size_t nlen = strlen(name);
+    size_t need = nlen + 2 + val->l + 1;
+    if (ctx->len + need >= ctx->cap) return;
+    memcpy(ctx->buf + ctx->len, name, nlen);
+    ctx->len += nlen;
+    ctx->buf[ctx->len++] = ':';
+    ctx->buf[ctx->len++] = ' ';
+    memcpy(ctx->buf + ctx->len, val->p, val->l);
+    ctx->len += val->l;
+    ctx->buf[ctx->len++] = '\n';
+    ctx->buf[ctx->len] = '\0';
+}
+
+static bool pack_reason_hdr_cb(const struct sip_hdr *hdr, const struct sip_msg *msg, void *arg) {
+    (void)msg;
+    struct hdr_pack_ctx *ctx = (struct hdr_pack_ctx *)arg;
+    if (hdr) {
+        pack_append_line(ctx, "Reason", &hdr->val);
+    }
+    return false;
+}
+
+static void pack_simhub_headers(const struct sip_msg *msg, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return;
+    out[0] = '\0';
+    if (!msg) return;
+
+    struct hdr_pack_ctx ctx = { .buf = out, .cap = out_cap, .len = 0 };
+    static const char *kHeaders[] = {
+        "X-SimHub-Line-Id",
+        "X-SimHub-Peer-Number",
+        "X-SimHub-Own-Number",
+        "X-SimHub-Transfer",
+        "X-SimHub-Transfer-Reason",
+        "X-SimHub-Risk-Level",
+        "X-SimHub-Risk-Tag",
+        "X-SimHub-Call-Id",
+        "P-Asserted-Identity",
+    };
+    for (size_t i = 0; i < sizeof(kHeaders) / sizeof(kHeaders[0]); ++i) {
+        const struct sip_hdr *h = sip_msg_xhdr(msg, kHeaders[i]);
+        if (h) {
+            pack_append_line(&ctx, kHeaders[i], &h->val);
+        }
+    }
+    sip_msg_xhdr_apply(msg, true, "Reason", pack_reason_hdr_cb, &ctx);
+}
+
+static bool header_name_equals_ci(const char *line, size_t name_len, const char *expected) {
+    size_t elen = strlen(expected);
+    if (name_len != elen) return false;
+    for (size_t i = 0; i < elen; ++i) {
+        if (tolower((unsigned char)line[i]) != tolower((unsigned char)expected[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Passively inspects inbound SIP packets for `Reason:` headers (which may appear
+ * multiple times on CANCEL, BYE, or 4xx-6xx failure responses, e.g. both Q.850
+ * and SIP;text="CARRIER_BUSY") and forwards them keyed by Call-ID to Kotlin.
+ */
+static void on_sip_trace(
+    bool tx,
+    enum sip_transp tp,
+    const struct sa *src,
+    const struct sa *dst,
+    const uint8_t *pkt,
+    size_t len,
+    void *arg
+) {
+    (void)tp;
+    (void)src;
+    (void)dst;
+    (void)arg;
+    if (tx || !pkt || len < 16 || !g_callback || !g_mid_on_call_reasons) return;
+
+    const char *p = (const char *)pkt;
+    const char *end = p + len;
+
+    char callid_buf[256] = {0};
+    char reasons_buf[2048] = {0};
+    size_t reasons_len = 0;
+
+    /* Skip request/status line */
+    const char *nl = memchr(p, '\n', (size_t)(end - p));
+    if (!nl) return;
+    const char *line = nl + 1;
+
+    while (line < end) {
+        const char *line_end = memchr(line, '\n', (size_t)(end - line));
+        const char *next_line = line_end ? (line_end + 1) : end;
+        const char *trim_end = line_end ? line_end : end;
+        if (trim_end > line && trim_end[-1] == '\r') {
+            trim_end--;
+        }
+        /* Blank line terminates SIP header block */
+        if (trim_end == line) {
+            break;
+        }
+
+        const char *colon = memchr(line, ':', (size_t)(trim_end - line));
+        if (colon && colon > line) {
+            const char *name_end = colon;
+            while (name_end > line && (name_end[-1] == ' ' || name_end[-1] == '\t')) {
+                name_end--;
+            }
+            size_t name_len = (size_t)(name_end - line);
+            const char *val = colon + 1;
+            while (val < trim_end && (*val == ' ' || *val == '\t')) {
+                val++;
+            }
+            while (trim_end > val && (trim_end[-1] == ' ' || trim_end[-1] == '\t')) {
+                trim_end--;
+            }
+            size_t val_len = (size_t)(trim_end - val);
+
+            if (val_len > 0) {
+                if (callid_buf[0] == '\0' &&
+                    (header_name_equals_ci(line, name_len, "Call-ID") ||
+                     header_name_equals_ci(line, name_len, "i"))) {
+                    size_t copy_n = val_len < sizeof(callid_buf) - 1 ? val_len : sizeof(callid_buf) - 1;
+                    memcpy(callid_buf, val, copy_n);
+                    callid_buf[copy_n] = '\0';
+                } else if (header_name_equals_ci(line, name_len, "Reason")) {
+                    size_t need = 8 + val_len + 1;
+                    if (reasons_len + need < sizeof(reasons_buf)) {
+                        memcpy(reasons_buf + reasons_len, "Reason: ", 8);
+                        reasons_len += 8;
+                        memcpy(reasons_buf + reasons_len, val, val_len);
+                        reasons_len += val_len;
+                        reasons_buf[reasons_len++] = '\n';
+                        reasons_buf[reasons_len] = '\0';
+                    }
+                }
+            }
+        }
+        line = next_line;
+    }
+
+    if (callid_buf[0] == '\0' || reasons_len == 0) {
+        return;
+    }
+
+    bool did_attach = false;
+    JNIEnv *env = attach_jni_env(&did_attach);
+    if (!env) return;
+
+    jstring j_cid = safe_new_jstring(env, callid_buf);
+    jstring j_reasons = safe_new_jstring(env, reasons_buf);
+    (*env)->CallVoidMethod(env, g_callback, g_mid_on_call_reasons, j_cid, j_reasons);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, j_cid);
+    (*env)->DeleteLocalRef(env, j_reasons);
+    detach_jni_env(did_attach);
+}
+
+static void on_bevent(enum bevent_ev ev, struct bevent *event, void *arg) {
+    (void)arg;
+    if (!g_callback) return;
+
+    bool did_attach = false;
+    JNIEnv *env = attach_jni_env(&did_attach);
+    if (!env) return;
+
+    if (ev == BEVENT_SIPSESS_CONN) {
+        const struct sip_msg *msg = bevent_get_msg(event);
+        struct ua *ua = msg ? uag_find_msg(msg) : bevent_get_ua(event);
+        if (msg && ua) {
+            char callid_buf[256] = {0};
+            char from_buf[256] = {0};
+            char hdrs_buf[4096] = {0};
+            if (msg->callid.p && msg->callid.l > 0) {
+                size_t n = msg->callid.l < sizeof(callid_buf) - 1 ? msg->callid.l : sizeof(callid_buf) - 1;
+                memcpy(callid_buf, msg->callid.p, n);
+            }
+            if (msg->from.auri.p && msg->from.auri.l > 0) {
+                size_t n = msg->from.auri.l < sizeof(from_buf) - 1 ? msg->from.auri.l : sizeof(from_buf) - 1;
+                memcpy(from_buf, msg->from.auri.p, n);
+            }
+            pack_simhub_headers(msg, hdrs_buf, sizeof(hdrs_buf));
+
+            jstring j_callid = safe_new_jstring(env, callid_buf);
+            jstring j_from = safe_new_jstring(env, from_buf);
+            jstring j_hdrs = safe_new_jstring(env, hdrs_buf);
+            jint decision = (*env)->CallIntMethod(
+                env,
+                g_callback,
+                g_mid_on_incoming_invite,
+                (jlong)(uintptr_t)ua,
+                j_callid,
+                j_from,
+                j_hdrs
+            );
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+                decision = 500;
+            }
+            (*env)->DeleteLocalRef(env, j_callid);
+            (*env)->DeleteLocalRef(env, j_from);
+            (*env)->DeleteLocalRef(env, j_hdrs);
+
+            if (decision == 0) {
+                int err = ua_accept(ua, msg);
+                if (err != 0) {
+                    LOGW("ua_accept failed: %d", err);
+                    sip_treply(NULL, uag_sip(), msg, 500, "Accept Failed");
+                }
+            } else {
+                uint16_t scode = (decision >= 400 && decision <= 699) ? (uint16_t)decision : 486;
+                const char *reason = (scode == 486) ? "Busy Here" : (scode == 603 ? "Decline" : "Rejected");
+                sip_treply(NULL, uag_sip(), msg, scode, reason);
+            }
+        }
+        detach_jni_env(did_attach);
+        return;
+    }
+
+    const char *ev_name = bevent_str(ev);
+    const char *text = bevent_get_text(event);
+    struct ua *ua = bevent_get_ua(event);
+    struct call *call = bevent_get_call(event);
+
+    switch (ev) {
+        case BEVENT_REGISTERING:
+        case BEVENT_REGISTER_OK:
+        case BEVENT_REGISTER_FAIL:
+        case BEVENT_UNREGISTERING:
+        case BEVENT_FALLBACK_OK:
+        case BEVENT_FALLBACK_FAIL:
+        case BEVENT_EXIT: {
+            jstring j_ev = safe_new_jstring(env, ev_name);
+            jstring j_txt = safe_new_jstring(env, text);
+            (*env)->CallVoidMethod(
+                env,
+                g_callback,
+                g_mid_on_ua_event,
+                j_ev,
+                (jlong)(uintptr_t)ua,
+                j_txt
+            );
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            }
+            (*env)->DeleteLocalRef(env, j_ev);
+            (*env)->DeleteLocalRef(env, j_txt);
+            break;
+        }
+        case BEVENT_CALL_INCOMING:
+        case BEVENT_CALL_OUTGOING:
+        case BEVENT_CALL_RINGING:
+        case BEVENT_CALL_PROGRESS:
+        case BEVENT_CALL_ANSWERED:
+        case BEVENT_CALL_ESTABLISHED:
+        case BEVENT_CALL_CLOSED:
+        case BEVENT_CALL_HOLD:
+        case BEVENT_CALL_RESUME:
+        case BEVENT_AUDIO_ERROR: {
+            if (!ua && call) {
+                ua = call_get_ua(call);
+            }
+            const char *cid = call ? call_id(call) : "";
+            const char *peer = call ? call_peeruri(call) : "";
+            uint16_t scode = call ? call_scode(call) : 0;
+
+            jstring j_ev = safe_new_jstring(env, ev_name);
+            jstring j_cid = safe_new_jstring(env, cid);
+            jstring j_peer = safe_new_jstring(env, peer);
+            jstring j_txt = safe_new_jstring(env, text);
+            (*env)->CallVoidMethod(
+                env,
+                g_callback,
+                g_mid_on_call_event,
+                j_ev,
+                (jlong)(uintptr_t)ua,
+                (jlong)(uintptr_t)call,
+                j_cid,
+                j_peer,
+                (jint)scode,
+                j_txt
+            );
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            }
+            (*env)->DeleteLocalRef(env, j_ev);
+            (*env)->DeleteLocalRef(env, j_cid);
+            (*env)->DeleteLocalRef(env, j_peer);
+            (*env)->DeleteLocalRef(env, j_txt);
+            break;
+        }
+        default:
+            break;
+    }
+
+    detach_jni_env(did_attach);
+}
+
+static void on_options_resp(int err, const struct sip_msg *msg, void *arg) {
+    if (!g_callback) return;
+    bool did_attach = false;
+    JNIEnv *env = attach_jni_env(&did_attach);
+    if (!env) return;
+
+    jint scode = (msg != NULL) ? (jint)msg->scode : 0;
+    (*env)->CallVoidMethod(
+        env,
+        g_callback,
+        g_mid_on_options_result,
+        (jlong)(uintptr_t)arg,
+        (jint)err,
+        scode
+    );
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+    detach_jni_env(did_attach);
+}
+
+static void *re_main_thread(void *arg) {
+    (void)arg;
+    LOGI("baresip re_main loop starting");
+    re_main(NULL);
+    LOGI("baresip re_main loop exited");
+    return NULL;
+}
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    (void)reserved;
+    g_jvm = vm;
+    return JNI_VERSION_1_6;
+}
+
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeStart(
+    JNIEnv *env,
+    jobject thiz,
+    jstring jConfigText,
+    jobject jCallback
+) {
+    (void)thiz;
+    pthread_mutex_lock(&g_state_mu);
+    if (atomic_load(&g_running)) {
+        pthread_mutex_unlock(&g_state_mu);
+        return 0;
+    }
+
+    jclass cb_cls = (*env)->GetObjectClass(env, jCallback);
+    if (!cb_cls) {
+        pthread_mutex_unlock(&g_state_mu);
+        return -1;
+    }
+    g_mid_on_ua_event = (*env)->GetMethodID(
+        env, cb_cls, "onUaEvent", "(Ljava/lang/String;JLjava/lang/String;)V");
+    g_mid_on_incoming_invite = (*env)->GetMethodID(
+        env, cb_cls, "onIncomingInvite", "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)I");
+    g_mid_on_call_reasons = (*env)->GetMethodID(
+        env, cb_cls, "onCallReasonHeaders", "(Ljava/lang/String;Ljava/lang/String;)V");
+    g_mid_on_call_event = (*env)->GetMethodID(
+        env, cb_cls, "onCallEvent", "(Ljava/lang/String;JJLjava/lang/String;Ljava/lang/String;ILjava/lang/String;)V");
+    g_mid_on_options_result = (*env)->GetMethodID(
+        env, cb_cls, "onOptionsResult", "(JII)V");
+    (*env)->DeleteLocalRef(env, cb_cls);
+
+    if (!g_mid_on_ua_event || !g_mid_on_incoming_invite ||
+        !g_mid_on_call_reasons || !g_mid_on_call_event || !g_mid_on_options_result) {
+        LOGE("failed to resolve BaresipEventSink callback methods");
+        pthread_mutex_unlock(&g_state_mu);
+        return -2;
+    }
+
+    g_callback = (*env)->NewGlobalRef(env, jCallback);
+
+    int err = libre_init();
+    if (err != 0) {
+        LOGE("libre_init failed: %d", err);
+        (*env)->DeleteGlobalRef(env, g_callback);
+        g_callback = NULL;
+        pthread_mutex_unlock(&g_state_mu);
+        return err;
+    }
+
+    log_enable_stdout(false);
+    log_enable_info(true);
+    log_register_handler(&g_android_log);
+
+    const char *cfg_utf = (*env)->GetStringUTFChars(env, jConfigText, NULL);
+    if (cfg_utf) {
+        err = conf_configure_buf((const uint8_t *)cfg_utf, strlen(cfg_utf));
+        (*env)->ReleaseStringUTFChars(env, jConfigText, cfg_utf);
+    }
+    if (err != 0) {
+        LOGW("conf_configure_buf returned %d", err);
+    }
+
+    struct config *cfg = conf_config();
+    if (cfg) {
+        cfg->call.accept = false;
+    }
+
+    err = baresip_init(cfg);
+    if (err != 0) {
+        LOGE("baresip_init failed: %d", err);
+        goto fail;
+    }
+
+    err = ua_init("SimHubPhone/baresip", true, true, true);
+    if (err != 0) {
+        LOGE("ua_init failed: %d", err);
+        goto fail_baresip;
+    }
+
+    if (uag_sip() != NULL) {
+        sip_set_trace_handler(uag_sip(), on_sip_trace);
+    }
+
+    err = conf_modules();
+    if (err != 0) {
+        LOGW("conf_modules returned %d", err);
+    }
+
+    err = bevent_register(on_bevent, NULL);
+    if (err != 0) {
+        LOGE("bevent_register failed: %d", err);
+        goto fail_ua;
+    }
+
+    if (pthread_create(&g_re_thread, NULL, re_main_thread, NULL) != 0) {
+        LOGE("pthread_create for re_main failed");
+        bevent_unregister(on_bevent);
+        err = -3;
+        goto fail_ua;
+    }
+
+    g_re_thread_started = true;
+    atomic_store(&g_running, true);
+    pthread_mutex_unlock(&g_state_mu);
+    LOGI("baresip engine started");
+    return 0;
+
+fail_ua:
+    if (uag_sip() != NULL) {
+        sip_set_trace_handler(uag_sip(), NULL);
+    }
+    ua_close();
+    mod_close();
+fail_baresip:
+    baresip_close();
+fail:
+    log_unregister_handler(&g_android_log);
+    libre_close();
+    if (g_callback) {
+        (*env)->DeleteGlobalRef(env, g_callback);
+        g_callback = NULL;
+    }
+    pthread_mutex_unlock(&g_state_mu);
+    return err;
+}
+
+JNIEXPORT void JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeStop(JNIEnv *env, jobject thiz) {
+    (void)thiz;
+    pthread_mutex_lock(&g_state_mu);
+    if (!atomic_load(&g_running)) {
+        pthread_mutex_unlock(&g_state_mu);
+        return;
+    }
+    atomic_store(&g_running, false);
+    pthread_mutex_unlock(&g_state_mu);
+
+    re_thread_enter();
+    if (uag_sip() != NULL) {
+        sip_set_trace_handler(uag_sip(), NULL);
+    }
+    ua_stop_all(true);
+    re_cancel();
+    re_thread_leave();
+
+    if (g_re_thread_started) {
+        pthread_join(g_re_thread, NULL);
+        g_re_thread_started = false;
+    }
+
+    bevent_unregister(on_bevent);
+    ua_close();
+    mod_close();
+    baresip_close();
+    log_unregister_handler(&g_android_log);
+    libre_close();
+
+    pthread_mutex_lock(&g_state_mu);
+    if (g_callback) {
+        (*env)->DeleteGlobalRef(env, g_callback);
+        g_callback = NULL;
+    }
+    pthread_mutex_unlock(&g_state_mu);
+    LOGI("baresip engine stopped");
+}
+
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeSetDnsServers(
+    JNIEnv *env,
+    jobject thiz,
+    jobjectArray jServers
+) {
+    (void)thiz;
+    if (!atomic_load(&g_running) || !jServers) return -1;
+    jsize count = (*env)->GetArrayLength(env, jServers);
+    if (count <= 0) return 0;
+    if (count > 8) count = 8;
+
+    struct sa nsv[8];
+    size_t valid = 0;
+    for (jsize i = 0; i < count; ++i) {
+        jstring item = (jstring)(*env)->GetObjectArrayElement(env, jServers, i);
+        if (!item) continue;
+        const char *addr = (*env)->GetStringUTFChars(env, item, NULL);
+        if (addr && sa_set_str(&nsv[valid], addr, 53) == 0) {
+            valid++;
+        }
+        if (addr) (*env)->ReleaseStringUTFChars(env, item, addr);
+        (*env)->DeleteLocalRef(env, item);
+    }
+    if (valid == 0) return 0;
+
+    re_thread_enter();
+    int err = atomic_load(&g_running) ? net_use_nameserver(baresip_network(), nsv, valid) : -1;
+    re_thread_leave();
+    return err;
+}
+
+JNIEXPORT jlong JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeUaAlloc(
+    JNIEnv *env,
+    jobject thiz,
+    jstring jAor
+) {
+    (void)thiz;
+    if (!atomic_load(&g_running) || !jAor) return 0;
+    const char *aor = (*env)->GetStringUTFChars(env, jAor, NULL);
+    if (!aor) return 0;
+
+    struct ua *ua = NULL;
+    int err = -1;
+    re_thread_enter();
+    if (atomic_load(&g_running)) {
+        err = ua_alloc(&ua, aor);
+    }
+    re_thread_leave();
+
+    (*env)->ReleaseStringUTFChars(env, jAor, aor);
+    if (err != 0 || !ua) {
+        LOGE("ua_alloc failed: %d", err);
+        return 0;
+    }
+    return (jlong)(uintptr_t)ua;
+}
+
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeUaRegister(
+    JNIEnv *env,
+    jobject thiz,
+    jlong uaPtr
+) {
+    (void)env;
+    (void)thiz;
+    if (!atomic_load(&g_running) || uaPtr == 0) return -1;
+    int err = -1;
+    re_thread_enter();
+    struct ua *ua = atomic_load(&g_running) ? find_live_ua(uaPtr) : NULL;
+    if (ua != NULL) {
+        err = ua_register(ua);
+    }
+    re_thread_leave();
+    return err;
+}
+
+JNIEXPORT void JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeUaUnregister(
+    JNIEnv *env,
+    jobject thiz,
+    jlong uaPtr
+) {
+    (void)env;
+    (void)thiz;
+    if (!atomic_load(&g_running) || uaPtr == 0) return;
+    re_thread_enter();
+    struct ua *ua = atomic_load(&g_running) ? find_live_ua(uaPtr) : NULL;
+    if (ua != NULL) {
+        ua_unregister(ua);
+    }
+    re_thread_leave();
+}
+
+JNIEXPORT void JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeUaDestroy(
+    JNIEnv *env,
+    jobject thiz,
+    jlong uaPtr
+) {
+    (void)env;
+    (void)thiz;
+    if (!atomic_load(&g_running) || uaPtr == 0) return;
+    re_thread_enter();
+    struct ua *ua = atomic_load(&g_running) ? find_live_ua(uaPtr) : NULL;
+    if (ua != NULL) {
+        ua_destroy(ua);
+    }
+    re_thread_leave();
+}
+
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeUaSetCustomHeader(
+    JNIEnv *env,
+    jobject thiz,
+    jlong uaPtr,
+    jstring jName,
+    jstring jValue
+) {
+    (void)thiz;
+    if (!atomic_load(&g_running) || uaPtr == 0 || !jName) return -1;
+    const char *name_s = (*env)->GetStringUTFChars(env, jName, NULL);
+    const char *val_s = jValue ? (*env)->GetStringUTFChars(env, jValue, NULL) : NULL;
+
+    struct pl name_pl;
+    pl_set_str(&name_pl, name_s ? name_s : "");
+
+    int err = -1;
+    re_thread_enter();
+    struct ua *ua = atomic_load(&g_running) ? find_live_ua(uaPtr) : NULL;
+    if (ua != NULL) {
+        ua_rm_custom_hdr(ua, &name_pl);
+        err = 0;
+        if (val_s && val_s[0] != '\0') {
+            struct pl val_pl;
+            pl_set_str(&val_pl, val_s);
+            err = ua_add_custom_hdr(ua, &name_pl, &val_pl);
+        }
+    }
+    re_thread_leave();
+
+    if (name_s) (*env)->ReleaseStringUTFChars(env, jName, name_s);
+    if (val_s) (*env)->ReleaseStringUTFChars(env, jValue, val_s);
+    return err;
+}
+
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeUaSendOptions(
+    JNIEnv *env,
+    jobject thiz,
+    jlong uaPtr,
+    jstring jUri
+) {
+    (void)thiz;
+    if (!atomic_load(&g_running) || uaPtr == 0 || !jUri) return -1;
+    const char *uri_s = (*env)->GetStringUTFChars(env, jUri, NULL);
+    if (!uri_s) return -1;
+
+    int err = -1;
+    re_thread_enter();
+    struct ua *ua = atomic_load(&g_running) ? find_live_ua(uaPtr) : NULL;
+    if (ua != NULL) {
+        err = ua_options_send(ua, uri_s, on_options_resp, ua);
+    }
+    re_thread_leave();
+
+    (*env)->ReleaseStringUTFChars(env, jUri, uri_s);
+    return err;
+}
+
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeResetTransports(
+    JNIEnv *env,
+    jobject thiz,
+    jboolean reRegister,
+    jboolean reinvite
+) {
+    (void)env;
+    (void)thiz;
+    if (!atomic_load(&g_running)) return -1;
+    int err = -1;
+    re_thread_enter();
+    if (atomic_load(&g_running)) {
+        err = uag_reset_transp(reRegister == JNI_TRUE, reinvite == JNI_TRUE);
+    }
+    re_thread_leave();
+    return err;
+}
+
+JNIEXPORT jlong JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeDial(
+    JNIEnv *env,
+    jobject thiz,
+    jlong uaPtr,
+    jstring jTargetUri
+) {
+    (void)thiz;
+    if (!atomic_load(&g_running) || uaPtr == 0 || !jTargetUri) return 0;
+    const char *uri_s = (*env)->GetStringUTFChars(env, jTargetUri, NULL);
+    if (!uri_s) return 0;
+
+    struct call *call = NULL;
+    int err = -1;
+    re_thread_enter();
+    struct ua *ua = atomic_load(&g_running) ? find_live_ua(uaPtr) : NULL;
+    if (ua != NULL) {
+        err = ua_connect(ua, &call, NULL, uri_s, VIDMODE_OFF);
+    }
+    re_thread_leave();
+
+    (*env)->ReleaseStringUTFChars(env, jTargetUri, uri_s);
+    if (err != 0 || !call) {
+        LOGE("ua_connect failed: %d", err);
+        return 0;
+    }
+    return (jlong)(uintptr_t)call;
+}
+
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeAnswer(
+    JNIEnv *env,
+    jobject thiz,
+    jlong uaPtr,
+    jlong callPtr
+) {
+    (void)env;
+    (void)thiz;
+    if (!atomic_load(&g_running) || callPtr == 0) return -1;
+    int err = -1;
+    re_thread_enter();
+    struct ua *live_ua = NULL;
+    struct call *call = atomic_load(&g_running) ? find_live_call(uaPtr, callPtr, &live_ua) : NULL;
+    if (call != NULL && live_ua != NULL) {
+        err = ua_answer(live_ua, call, VIDMODE_OFF);
+    }
+    re_thread_leave();
+    return err;
+}
+
+JNIEXPORT void JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeHangup(
+    JNIEnv *env,
+    jobject thiz,
+    jlong uaPtr,
+    jlong callPtr,
+    jint code,
+    jstring jReason
+) {
+    (void)thiz;
+    if (!atomic_load(&g_running) || callPtr == 0) return;
+    const char *reason_s = jReason ? (*env)->GetStringUTFChars(env, jReason, NULL) : NULL;
+    uint16_t scode = (code >= 400 && code <= 699) ? (uint16_t)code : 0;
+
+    re_thread_enter();
+    struct ua *live_ua = NULL;
+    struct call *call = atomic_load(&g_running) ? find_live_call(uaPtr, callPtr, &live_ua) : NULL;
+    if (call != NULL) {
+        if (live_ua != NULL) {
+            ua_hangup(live_ua, call, scode, (reason_s && reason_s[0]) ? reason_s : NULL);
+        } else {
+            call_hangup(call, scode, (reason_s && reason_s[0]) ? reason_s : NULL);
+        }
+    }
+    re_thread_leave();
+
+    if (reason_s) (*env)->ReleaseStringUTFChars(env, jReason, reason_s);
+}
+
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeSetMute(
+    JNIEnv *env,
+    jobject thiz,
+    jlong callPtr,
+    jboolean muted
+) {
+    (void)env;
+    (void)thiz;
+    if (!atomic_load(&g_running) || callPtr == 0) return -1;
+    int rc = -1;
+    re_thread_enter();
+    struct call *call = atomic_load(&g_running) ? find_live_call(0, callPtr, NULL) : NULL;
+    if (call != NULL) {
+        struct audio *au = call_audio(call);
+        if (au != NULL) {
+            audio_mute(au, muted == JNI_TRUE);
+            rc = 0;
+        } else {
+            rc = -2;
+        }
+    }
+    re_thread_leave();
+    return rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeSetHold(
+    JNIEnv *env,
+    jobject thiz,
+    jlong callPtr,
+    jboolean hold
+) {
+    (void)env;
+    (void)thiz;
+    if (!atomic_load(&g_running) || callPtr == 0) return -1;
+    int err = -1;
+    re_thread_enter();
+    struct call *call = atomic_load(&g_running) ? find_live_call(0, callPtr, NULL) : NULL;
+    if (call != NULL) {
+        err = call_hold(call, hold == JNI_TRUE);
+    }
+    re_thread_leave();
+    return err;
+}
+
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeSendDtmf(
+    JNIEnv *env,
+    jobject thiz,
+    jlong callPtr,
+    jchar digit
+) {
+    (void)env;
+    (void)thiz;
+    if (!atomic_load(&g_running) || callPtr == 0) return -1;
+    int err = -1;
+    re_thread_enter();
+    struct call *call = atomic_load(&g_running) ? find_live_call(0, callPtr, NULL) : NULL;
+    if (call != NULL) {
+        err = call_send_digit(call, (char)digit);
+    }
+    re_thread_leave();
+    return err;
+}

@@ -65,7 +65,7 @@ private data class ManagedAccount(
  * hold/unhold, DTMF, single-call microphone exclusivity, and custom SimHub
  * incoming headers (`X-SimHub-Own-Number`, `X-SimHub-Transfer*`).
  */
-class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
+class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : local.simhub.phone.sip.NativeSipCore {
     companion object {
         // Synced with PhoneAccountStore.MAX_LIVE_SIP_TRANSPORTS (native PJSUA_MAX_ACC=8).
         private const val MAX_LIVE_PJSIP_ACCOUNTS = PhoneAccountStore.MAX_LIVE_SIP_TRANSPORTS
@@ -125,32 +125,32 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         ensureRegistered(fromTimer = true)
     }
 
-    fun isSpeakerOn(): Boolean = currentAudioRoute == "speaker"
+    override fun isSpeakerOn(): Boolean = currentAudioRoute == "speaker"
 
-    fun currentAudioRoute(): String = currentAudioRoute
+    override fun currentAudioRoute(): String = currentAudioRoute
 
-    fun pendingUserAudioRoute(): String? = pendingUserAudioRoute
+    override fun pendingUserAudioRoute(): String? = pendingUserAudioRoute
 
-    fun clearPendingUserAudioRoute() {
+    override fun clearPendingUserAudioRoute() {
         pendingUserAudioRoute = null
     }
 
-    fun hasPendingUserSpeakerOverride(): Boolean = pendingUserAudioRoute == "speaker"
+    override fun hasPendingUserSpeakerOverride(): Boolean = pendingUserAudioRoute == "speaker"
 
-    fun clearPendingUserSpeakerOverride() {
+    override fun clearPendingUserSpeakerOverride() {
         if (pendingUserAudioRoute == "speaker") {
             pendingUserAudioRoute = null
         }
     }
 
-    fun initialize(values: Map<*, *>) {
+    override fun initialize(values: Map<*, *>) {
         val nullAudio = values["null_audio"] == true
         val allowSelfSigned = values["allow_self_signed_tls"] == true
         ensureEndpoint(nullAudio = nullAudio, allowSelfSignedTls = allowSelfSigned)
         emit(mapOf("type" to "registration", "state" to "unregistered"))
     }
 
-    fun syncAccounts(accounts: List<StoredSipAccount>, registerNow: Boolean) {
+    override fun syncAccounts(accounts: List<StoredSipAccount>, registerNow: Boolean) {
         storedOrder.clear()
         storedOrder.addAll(accounts)
 
@@ -262,7 +262,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         runCatching { acc.delete() }
     }
 
-    fun registerAll() {
+    override fun registerAll() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post { registerAll() }
             return
@@ -299,7 +299,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         emitAggregateRegistration()
     }
 
-    fun ensureRegistered(fromTimer: Boolean = false) {
+    override fun ensureRegistered(fromTimer: Boolean) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post { ensureRegistered(fromTimer) }
             return
@@ -356,7 +356,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         }
     }
 
-    fun keepAliveOrRefresh(forceRegister: Boolean = false) {
+    override fun keepAliveOrRefresh(forceRegister: Boolean) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post { keepAliveOrRefresh(forceRegister) }
             return
@@ -435,7 +435,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
      * immediately re-establish SIP/TLS registration so server-side Park-and-Ring
      * delivers the parked INVITE without waiting for periodic keepalive ticks.
      */
-    fun onPushWakeup(targetExtension: String = "") {
+    override fun onPushWakeup(targetExtension: String) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post { onPushWakeup(targetExtension) }
             return
@@ -593,7 +593,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         scheduleRegisterWave(uniqueKeys)
     }
 
-    fun onNetworkChanged() {
+    override fun onNetworkChanged() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post { onNetworkChanged() }
             return
@@ -716,7 +716,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         main.postDelayed(retryRunnable, delay)
     }
 
-    fun unregisterAll() {
+    override fun unregisterAll() {
         ensurePjThread("main")
         regWaveGen++
         main.removeCallbacks(retryRunnable)
@@ -739,14 +739,14 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         emitAggregateRegistration()
     }
 
-    fun accountsPayload(): List<Map<String, Any?>> = storedOrder.map { acc ->
+    override fun accountsPayload(): List<Map<String, Any?>> = storedOrder.map { acc ->
         acc.toFlutterMap(
             registrationState = regStates[acc.accountKey] ?: "unregistered",
             reason = regReasons[acc.accountKey],
         )
     }
 
-    fun dial(number: String, accountKey: String? = null) {
+    override fun dial(number: String, accountKey: String?) {
         ensurePjThread("caller")
         synchronized(callLock) {
             if (activeCall != null) error("当前已有通话正在进行")
@@ -809,7 +809,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         if (snapshot != null) emit(snapshot)
     }
 
-    fun answer(callId: String) {
+    override fun answer(callId: String) {
         ensurePjThread("caller")
         val call = synchronized(callLock) { activeCall } ?: return
         if (callId.isNotBlank() && call.callUid != callId) return
@@ -818,7 +818,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         call.answer(param)
     }
 
-    fun hangup(callId: String? = null) {
+    override fun hangup(callId: String?) {
         ensurePjThread("caller")
         val call = synchronized(callLock) {
             val current = activeCall
@@ -904,7 +904,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         }
     }
 
-    fun setMute(value: Boolean) {
+    override fun setMute(value: Boolean) {
         ensurePjThread("caller")
         muted = value
         try {
@@ -917,7 +917,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         if (snapshot != null) emit(snapshot)
     }
 
-    fun setHold(value: Boolean) {
+    override fun setHold(value: Boolean) {
         ensurePjThread("caller")
         val call = synchronized(callLock) { activeCall?.takeIf { !it.disconnected } } ?: return
         if (call.held == value) return
@@ -937,7 +937,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         if (snapshot != null) emit(snapshot)
     }
 
-    fun setAudioRoute(route: String) {
+    override fun setAudioRoute(route: String) {
         val normalized = local.simhub.phone.audio.AudioRouteHelper.normalizeRoute(route)
         pendingUserAudioRoute = normalized
         currentAudioRoute = normalized
@@ -948,7 +948,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         if (snapshot != null) emit(snapshot)
     }
 
-    fun syncHardwareAudioRoute(route: String) {
+    override fun syncHardwareAudioRoute(route: String) {
         val normalized = local.simhub.phone.audio.AudioRouteHelper.normalizeRoute(route)
         if (pendingUserAudioRoute == normalized) {
             pendingUserAudioRoute = null
@@ -963,11 +963,11 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         }
     }
 
-    fun emitAudioRoutes(routes: List<Map<String, Any?>>) {
+    override fun emitAudioRoutes(routes: List<Map<String, Any?>>) {
         emit(mapOf("type" to "audioRoutes", "routes" to routes))
     }
 
-    fun resetCallAudioState() {
+    override fun resetCallAudioState() {
         muted = false
         currentAudioRoute = "earpiece"
         pendingUserAudioRoute = null
@@ -981,7 +981,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
             ?: "earpiece"
     }
 
-    fun sendDtmf(digit: String) {
+    override fun sendDtmf(digit: String) {
         ensurePjThread("caller")
         synchronized(callLock) { activeCall?.takeIf { !it.disconnected } }?.dialDtmf(digit)
     }
@@ -1234,7 +1234,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) {
         }
     }
 
-    fun dispose() {
+    override fun dispose() {
         ensurePjThread("main")
         val call = synchronized(callLock) {
             val c = activeCall

@@ -34,12 +34,20 @@ val requestedAbis =
         ?.takeIf { it.isNotEmpty() }
         ?: listOf("x86_64", "arm64-v8a")
 
+val sipEngine =
+    (project.findProperty("sipEngine") as String? ?: System.getenv("SIMHUB_SIP_ENGINE"))
+        ?.trim()
+        ?.lowercase()
+        ?.takeIf { it == "baresip" || it == "pjsip" }
+        ?: "pjsip"
+
 android {
     namespace = "local.simhub.phone"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = (project.findProperty("ndkVersion") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: flutter.ndkVersion
 
     buildFeatures {
+        buildConfig = true
         resValues = true
     }
 
@@ -53,7 +61,7 @@ android {
         applicationId = "local.simhub.phone"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = flutter.minSdkVersion
+        minSdk = if (sipEngine == "baresip") maxOf(flutter.minSdkVersion, 28) else flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
         // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
@@ -69,6 +77,7 @@ android {
                 .replace("\\", "\\\\")
                 .replace("\"", "\\\"")
         resValue("string", "simhub_update_manifest_url", updateManifestUrl)
+        buildConfigField("String", "SIP_ENGINE", "\"$sipEngine\"")
 
         // PJSIP is built for both the x86_64 emulator and arm64 phones.
         ndk {
@@ -90,6 +99,11 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            if (sipEngine == "baresip") {
+                excludes += setOf("**/libpjsua2.so", "**/libc++_shared.so")
+            } else {
+                excludes += setOf("**/libsimhub_baresip.so")
+            }
         }
     }
 

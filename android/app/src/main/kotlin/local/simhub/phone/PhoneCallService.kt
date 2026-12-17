@@ -456,13 +456,13 @@ class PhoneCallService : Service() {
         if (existingCore == null) {
             val stored = PhoneAccountStore.loadAll(applicationContext)
             if (stored.any { it.enabled }) {
-                val core = PjsipCore(PhoneRuntime::onCoreEvent)
+                val core = local.simhub.phone.sip.SipCoreFactory.create(PhoneRuntime::onCoreEvent)
                 PhoneRuntime.core = core
                 core.syncAccounts(stored, registerNow = true)
             } else {
                 val config = PhoneRuntime.pendingConfig
                 if (config != null) {
-                    val core = PjsipCore(PhoneRuntime::onCoreEvent)
+                    val core = local.simhub.phone.sip.SipCoreFactory.create(PhoneRuntime::onCoreEvent)
                     core.initialize(config)
                     PhoneRuntime.core = core
                     core.registerAll()

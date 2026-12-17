@@ -3,6 +3,7 @@ package local.simhub.phone
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import local.simhub.phone.sip.NativeSipCore
 import java.lang.ref.WeakReference
 
 /**
@@ -13,7 +14,7 @@ import java.lang.ref.WeakReference
 internal object PhoneRuntime {
     var context: Context? = null
     var bridge: PhoneCoreBridge? = null
-    var core: PjsipCore? = null
+    var core: NativeSipCore? = null
     var pendingConfig: Map<*, *>? = null
     var lastRegistration: Map<String, Any?>? = null
     var lastAccounts: Map<String, Any?>? = null

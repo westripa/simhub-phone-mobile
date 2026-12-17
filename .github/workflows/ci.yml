@@ -25,6 +25,7 @@ jobs:
       - run: flutter analyze
       - run: flutter test
       - run: bash -n scripts/build-pjsip-android.sh
+      - run: bash -n scripts/build-baresip-android.sh
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -64,4 +65,57 @@ jobs:
           flutter build apk --debug \
             --target-platform android-arm64 \
             -PabiFilters=arm64-v8a \
+            ${NDK_ARGS[@]+"${NDK_ARGS[@]}"}
+
+  check-and-build-baresip:
+    name: Build Android APK with baresip (arm64-v8a)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+          pub-cache: true
+      - run: flutter pub get
+      - run: bash -n scripts/build-baresip-android.sh
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+      - name: Cache baresip native build
+        id: cache-baresip
+        uses: actions/cache@v5
+        with:
+          path: |
+            android/app/src/main/jniLibs/arm64-v8a/libsimhub_baresip.so
+          key: baresip-4.14.0-re-4.14.0-openssl-3.0.16-opus-1.5.2-ndk-28.2.13676358-arm64-${{ hashFiles('scripts/build-baresip-android.sh', 'scripts/patches/re-ha1-digest.patch', 'android/app/src/main/cpp/simhub_baresip_jni.c') }}
+      - name: Install Android NDK 28 & CMake
+        if: steps.cache-baresip.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake
+          SDKMANAGER="$(find "${ANDROID_HOME}/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "ndk;28.2.13676358"
+      - name: Build baresip 4.14.0 + libre 4.14.0 + OpenSSL 3.0.16 + libopus 1.5.2 from source
+        if: steps.cache-baresip.outputs.cache-hit != 'true'
+        run: ANDROID_NDK_ROOT="${ANDROID_HOME}/ndk/28.2.13676358" ./scripts/build-baresip-android.sh --abis arm64-v8a
+      - name: Build Debug APK with baresip (arm64-v8a)
+        shell: bash
+        run: |
+          NDK_ARGS=()
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            PREINSTALLED_NDK="$(basename "$ANDROID_NDK_LATEST_HOME")"
+            if [ -d "${ANDROID_HOME}/ndk/${PREINSTALLED_NDK}" ]; then
+              NDK_ARGS+=(-PndkVersion="$PREINSTALLED_NDK")
+            fi
+          fi
+          flutter build apk --debug \
+            --target-platform android-arm64 \
+            -PabiFilters=arm64-v8a \
+            -PsipEngine=baresip \
             ${NDK_ARGS[@]+"${NDK_ARGS[@]}"}

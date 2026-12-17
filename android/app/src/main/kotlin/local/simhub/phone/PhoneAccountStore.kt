@@ -97,9 +97,16 @@ internal class SipCapacityExceededException(
  * and password secrets with an AndroidKeyStore AES-256-GCM key.
  */
 internal object PhoneAccountStore {
-    // Bundled libpjsua2.so (arm64-v8a / x86_64) is compiled with PJSUA_MAX_ACC=8;
-    // exceeding 8 distinct live SIP transports triggers a native assertion abort.
+    // Bundled libpjsua2.so is compiled with PJSUA_MAX_ACC=8; baresip uses a dynamic UA list.
     const val MAX_LIVE_SIP_TRANSPORTS = 8
+    const val MAX_BARESIP_LIVE_TRANSPORTS = 128
+
+    fun maxLiveSipTransports(): Int =
+        if (local.simhub.phone.sip.SipCoreFactory.activeEngine() == local.simhub.phone.sip.SipCoreFactory.ENGINE_BARESIP) {
+            MAX_BARESIP_LIVE_TRANSPORTS
+        } else {
+            MAX_LIVE_SIP_TRANSPORTS
+        }
     private const val TAG = "PhoneAccountStore"
     private const val PREFS_NAME = "simhub_phone_accounts"
     private const val KEY_ACCOUNTS = "accounts_v1"
@@ -224,8 +231,9 @@ internal object PhoneAccountStore {
 
             val normalized = normalizeDefaults(slots.filterNotNull())
             val projected = countLiveTransports(normalized)
-            if (projected > MAX_LIVE_SIP_TRANSPORTS) {
-                throw SipCapacityExceededException(projected, MAX_LIVE_SIP_TRANSPORTS)
+            val limit = maxLiveSipTransports()
+            if (projected > limit) {
+                throw SipCapacityExceededException(projected, limit)
             }
             saveLocked(context, normalized)
             normalized
@@ -261,8 +269,9 @@ internal object PhoneAccountStore {
         }
         if (enabled) {
             val projected = countLiveTransports(updated)
-            if (projected > MAX_LIVE_SIP_TRANSPORTS) {
-                throw SipCapacityExceededException(projected, MAX_LIVE_SIP_TRANSPORTS)
+            val limit = maxLiveSipTransports()
+            if (projected > limit) {
+                throw SipCapacityExceededException(projected, limit)
             }
         }
         saveLocked(context, updated)

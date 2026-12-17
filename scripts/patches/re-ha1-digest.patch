@@ -1,0 +1,20 @@
+--- a/src/sip/auth.c
++++ b/src/sip/auth.c
+@@ -124,8 +124,15 @@ static int mkdigest(struct mbuf **digestp, const struct realm *realm,
+ 	else
+ 		digest_printf = &md5_printf;
+ 
+-	err = digest_printf(ha1, "%s:%s:%s", realm->user, realm->realm,
+-			    realm->pass);
++	if (!use_sha256 && realm->pass &&
++	    strncmp(realm->pass, "ha1:", 4) == 0 &&
++	    strlen(realm->pass + 4) == MD5_SIZE * 2) {
++		err = str_hex(ha1, MD5_SIZE, realm->pass + 4);
++	}
++	else {
++		err = digest_printf(ha1, "%s:%s:%s", realm->user, realm->realm,
++				    realm->pass);
++	}
+ 	if (err)
+ 		goto out;
+ 

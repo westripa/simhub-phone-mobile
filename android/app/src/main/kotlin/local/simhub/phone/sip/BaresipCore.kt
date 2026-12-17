@@ -1,0 +1,1443 @@
+package local.simhub.phone.sip
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Base64
+import android.util.Log
+import local.simhub.phone.PhoneRuntime
+import local.simhub.phone.StoredSipAccount
+import local.simhub.phone.audio.AudioRouteHelper
+import java.io.File
+import java.security.KeyStore
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+
+private data class ManagedBaresipAccount(
+    val stored: StoredSipAccount,
+    val signature: String,
+    val uaPtr: Long,
+)
+
+private data class PendingInviteMeta(
+    val uaPtr: Long,
+    val remoteUri: String,
+    val headers: Map<String, String>,
+    val reasons: List<String>,
+)
+
+private class ActiveBaresipCall(
+    val uaPtr: Long,
+    var callPtr: Long,
+    val accountKey: String,
+    val incoming: Boolean,
+    val callUid: String = UUID.randomUUID().toString(),
+) {
+    var sipCallId: String = ""
+    var disconnected: Boolean = false
+    var peer: String = ""
+    var ownNumber: String = ""
+    var lineLabel: String = ""
+    var phase: String = if (incoming) "incoming" else "dialing"
+    var held: Boolean = false
+    var lineId: String? = null
+    var transferSource: String? = null
+    var transferReason: String? = null
+    var riskLevel: String? = null
+    var riskTag: String? = null
+    var gatewayCallId: String? = null
+    val startedAt: String = Instant.now().toString()
+    var answeredAt: String? = null
+    var localHangupRequested: Boolean = false
+    val sipReasons: MutableList<String> = mutableListOf()
+}
+
+/**
+ * Multi-account baresip + libre SIP UA engine implementing [NativeSipCore].
+ *
+ * Parity with PjsipCore:
+ * - Precomputed MD5 HA1 Digest auth (via BSD-licensed libre HA1 patch) & password auth
+ * - SIP/TLS (TLS 1.2/1.3) with Android system CA bundle + mandatory SDES-SRTP (`srtp-mand`)
+ * - Opus (16 kHz / 24 kbps / FEC / DTX off) + G.711 fallback over Android AAudio (API 28+,
+ *   hardware VOICE_COMMUNICATION AEC/NS/AGC) with OpenSL ES fallback on older platforms
+ * - Device multiplex mode (`X-SimHub-From-Number` outbound, `X-SimHub-Own-Number` inbound)
+ * - Anti-fraud / AI transfer metadata headers (`X-SimHub-Risk-*`, `X-SimHub-Transfer*`)
+ * - Full SIP `Reason` header capture on INVITE/CANCEL/BYE/failure responses
+ * - Single-call microphone exclusivity (486 Busy Here), hold/unhold, mute, RFC 4733 DTMF
+ * - SIP OPTIONS keepalive, network-change transport reset & DNS refresh, exponential backoff
+ */
+class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSipCore, BaresipEventSink {
+    companion object {
+        private const val TAG = "BaresipCore"
+        private const val REGISTER_WAVE_BATCH_SIZE = 4
+        private const val REGISTER_WAVE_INTERVAL_MS = 60L
+        private const val KEEPALIVE_PROBE_MIN_IDLE_MS = 10_000L
+        private const val KEEPALIVE_PROBE_TIMEOUT_MS = 12_000L
+        private const val FORCE_REFRESH_MIN_IDLE_MS = 15_000L
+        private const val AUTH_COOLDOWN_THRESHOLD = 3
+        private const val AUTH_COOLDOWN_MS = 300_000L
+        private const val MAX_TRACKED_REASON_CALLS = 32
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val callLock = Any()
+
+    @Volatile
+    private var engineStarted = false
+    private var engineVerifyServer = true
+    private var engineNullAudio = false
+    @Volatile
+    private var shuttingDown = false
+
+    private val storedOrder = mutableListOf<StoredSipAccount>()
+    @Volatile
+    private var storedSnapshot: List<StoredSipAccount> = emptyList()
+    private val managedAccounts = LinkedHashMap<String, ManagedBaresipAccount>()
+    private val managedBySipKey = ConcurrentHashMap<String, ManagedBaresipAccount>()
+    private val sipKeyByUaPtr = ConcurrentHashMap<Long, String>()
+    private val regStates = LinkedHashMap<String, String>()
+    private val regReasons = LinkedHashMap<String, String?>()
+    private val authRejectCounts = HashMap<String, Int>()
+    private val authCooldownUntilMs = HashMap<String, Long>()
+    private val lastTransportActivityAtMs = HashMap<String, Long>()
+    private val keepAliveProbeSentAtMs = HashMap<String, Long>()
+    private val pendingInvites = ConcurrentHashMap<String, PendingInviteMeta>()
+    private val observedReasonsByCallId = ConcurrentHashMap<String, MutableList<String>>()
+
+    private var regWaveGen = 0
+    @Volatile
+    private var pendingRegRefreshAfterCall = false
+
+    private var activeCall: ActiveBaresipCall? = null
+    @Volatile
+    private var muted = false
+    private var currentAudioRoute = "earpiece"
+    private var pendingUserAudioRoute: String? = null
+
+    private var retryAttempt = 0
+    private var retryScheduled = false
+    private val retryDelaysMs = longArrayOf(5_000L, 10_000L, 20_000L, 30_000L, 60_000L)
+    private val retryRunnable = Runnable {
+        retryScheduled = false
+        ensureRegistered(fromTimer = true)
+    }
+
+    override fun isSpeakerOn(): Boolean = currentAudioRoute == "speaker"
+
+    override fun currentAudioRoute(): String = currentAudioRoute
+
+    override fun pendingUserAudioRoute(): String? = pendingUserAudioRoute
+
+    override fun clearPendingUserAudioRoute() {
+        pendingUserAudioRoute = null
+    }
+
+    override fun hasPendingUserSpeakerOverride(): Boolean = pendingUserAudioRoute == "speaker"
+
+    override fun clearPendingUserSpeakerOverride() {
+        if (pendingUserAudioRoute == "speaker") {
+            pendingUserAudioRoute = null
+        }
+    }
+
+    override fun initialize(values: Map<*, *>) {
+        val nullAudio = values["null_audio"] == true
+        val allowSelfSigned = values["allow_self_signed_tls"] == true
+        ensureEngine(nullAudio = nullAudio, allowSelfSignedTls = allowSelfSigned)
+        emit(mapOf("type" to "registration", "state" to "unregistered"))
+    }
+
+    override fun syncAccounts(accounts: List<StoredSipAccount>, registerNow: Boolean) {
+        storedOrder.clear()
+        storedOrder.addAll(accounts)
+        storedSnapshot = accounts.toList()
+
+        val anySelfSigned = accounts.any { it.enabled && it.allowSelfSignedTls }
+        val anyNullAudio = accounts.any { it.enabled && it.nullAudio }
+        val needActiveEngine = accounts.any { it.enabled && it.hasCredential }
+
+        if (needActiveEngine) {
+            if (engineStarted &&
+                synchronized(callLock) { activeCall == null } &&
+                (engineVerifyServer != !anySelfSigned || engineNullAudio != anyNullAudio)
+            ) {
+                shutdownEngineOnly()
+            }
+            ensureEngine(nullAudio = anyNullAudio, allowSelfSignedTls = anySelfSigned)
+            refreshAndroidDns()
+        }
+
+        val desiredByKey = accounts.associateBy { it.accountKey }
+        val enabledBySipKey = LinkedHashMap<String, MutableList<StoredSipAccount>>()
+        for (acc in accounts) {
+            if (acc.enabled && acc.hasCredential) {
+                enabledBySipKey.getOrPut(acc.sipTransportKey()) { mutableListOf() }.add(acc)
+            }
+        }
+
+        val keysToRemove = managedAccounts.keys.filter { sipKey ->
+            val group = enabledBySipKey[sipKey]
+            group == null || managedAccounts[sipKey]?.signature != group.first().configSignature()
+        }
+        for (sipKey in keysToRemove) {
+            clearAuthRejection(sipKey)
+            lastTransportActivityAtMs.remove(sipKey)
+            keepAliveProbeSentAtMs.remove(sipKey)
+            val existing = managedAccounts.remove(sipKey) ?: continue
+            managedBySipKey.remove(sipKey)
+            sipKeyByUaPtr.remove(existing.uaPtr)
+            runCatching { BaresipNative.nativeUaUnregister(existing.uaPtr) }
+            runCatching { BaresipNative.nativeUaDestroy(existing.uaPtr) }
+        }
+        authRejectCounts.keys.retainAll(enabledBySipKey.keys)
+        authCooldownUntilMs.keys.retainAll(enabledBySipKey.keys)
+        lastTransportActivityAtMs.keys.retainAll(enabledBySipKey.keys)
+        keepAliveProbeSentAtMs.keys.retainAll(enabledBySipKey.keys)
+
+        regStates.keys.retainAll(desiredByKey.keys)
+        regReasons.keys.retainAll(desiredByKey.keys)
+
+        for (acc in accounts) {
+            if (!acc.enabled || !acc.hasCredential || !engineStarted) {
+                regStates[acc.accountKey] = "unregistered"
+                regReasons[acc.accountKey] = if (!acc.hasCredential && acc.enabled) "缺少凭据" else null
+            }
+        }
+
+        val toRegisterKeys = mutableListOf<String>()
+        if (engineStarted) {
+            for ((sipKey, group) in enabledBySipKey) {
+                val representative = group.first()
+                val existing = managedAccounts[sipKey]
+                if (existing != null) {
+                    val updated = existing.copy(stored = representative)
+                    managedAccounts[sipKey] = updated
+                    managedBySipKey[sipKey] = updated
+                    val sharedState = group.mapNotNull { regStates[it.accountKey] }
+                        .firstOrNull { it == "registered" || it == "registering" }
+                        ?: group.mapNotNull { regStates[it.accountKey] }.firstOrNull()
+                        ?: "unregistered"
+                    val sharedReason = if (sharedState == "failed") {
+                        group.mapNotNull { regReasons[it.accountKey] }.firstOrNull()
+                    } else {
+                        null
+                    }
+                    for (member in group) {
+                        regStates[member.accountKey] = sharedState
+                        regReasons[member.accountKey] = sharedReason
+                    }
+                    if (registerNow && sharedState != "registered" && sharedState != "registering" && !isAuthInCooldown(sipKey)) {
+                        toRegisterKeys.add(sipKey)
+                    }
+                    continue
+                }
+                if (createManagedAccount(sipKey, representative, group) && registerNow) {
+                    toRegisterKeys.add(sipKey)
+                }
+            }
+        }
+
+        emitAccountsSnapshot()
+        emitAggregateRegistration()
+        if (toRegisterKeys.isNotEmpty()) {
+            scheduleRegisterWave(toRegisterKeys)
+        }
+    }
+
+    override fun registerAll() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { registerAll() }
+            return
+        }
+        if (!engineStarted) {
+            if (storedOrder.any { it.enabled && it.hasCredential }) {
+                syncAccounts(storedOrder.toList(), registerNow = true)
+            }
+            return
+        }
+        refreshAndroidDns()
+        clearAllAuthRejections()
+        val keys = managedAccounts.keys.toList()
+        if (keys.isEmpty()) {
+            if (storedOrder.any { it.enabled && it.hasCredential }) {
+                syncAccounts(storedOrder.toList(), registerNow = true)
+            }
+            return
+        }
+        scheduleRegisterWave(keys)
+    }
+
+    override fun ensureRegistered(fromTimer: Boolean) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { ensureRegistered(fromTimer) }
+            return
+        }
+        if (!engineStarted || shuttingDown) return
+        val pendingKeys = managedAccounts.keys.filter { sipKey ->
+            if (isAuthInCooldown(sipKey)) return@filter false
+            val group = storedOrder.filter { it.enabled && it.hasCredential && it.sipTransportKey() == sipKey }
+            group.isNotEmpty() && group.any { regStates[it.accountKey] != "registered" }
+        }
+        if (pendingKeys.isEmpty()) {
+            retryAttempt = 0
+            retryScheduled = false
+            return
+        }
+        if (fromTimer) {
+            refreshAndroidDns()
+        }
+        scheduleRegisterWave(pendingKeys)
+    }
+
+    override fun keepAliveOrRefresh(forceRegister: Boolean) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { keepAliveOrRefresh(forceRegister) }
+            return
+        }
+        if (!engineStarted || shuttingDown) return
+        if (synchronized(callLock) { activeCall != null }) return
+
+        ensureRegistered(fromTimer = false)
+
+        val now = SystemClock.elapsedRealtime()
+        val streamKeys = registeredStreamSipKeys()
+        if (streamKeys.isEmpty()) return
+
+        if (forceRegister) {
+            val staleKeys = streamKeys.filter { sipKey ->
+                val last = lastTransportActivityAtMs[sipKey] ?: 0L
+                now - last >= FORCE_REFRESH_MIN_IDLE_MS
+            }
+            if (staleKeys.isNotEmpty()) {
+                Log.i(TAG, "proactively refreshing ${staleKeys.size} stream SIP account(s) after wake/resume")
+                refreshAndroidDns()
+                scheduleRegisterWave(staleKeys)
+            }
+            return
+        }
+
+        val timedOutKeys = mutableListOf<String>()
+        for (sipKey in streamKeys) {
+            val probeAt = keepAliveProbeSentAtMs[sipKey]
+            if (probeAt != null) {
+                if (now - probeAt >= KEEPALIVE_PROBE_TIMEOUT_MS) {
+                    Log.w(TAG, "keepalive OPTIONS timed out account=${maskId(sipKey)}")
+                    keepAliveProbeSentAtMs.remove(sipKey)
+                    timedOutKeys.add(sipKey)
+                }
+                continue
+            }
+            val lastActivity = lastTransportActivityAtMs[sipKey] ?: 0L
+            if (now - lastActivity < KEEPALIVE_PROBE_MIN_IDLE_MS) continue
+
+            val managed = managedAccounts[sipKey] ?: continue
+            val targetUri = "sip:${managed.stored.domain};transport=${managed.stored.transport}"
+            val err = runCatching {
+                BaresipNative.nativeUaSendOptions(managed.uaPtr, targetUri)
+            }.getOrDefault(-1)
+            if (err == 0) {
+                keepAliveProbeSentAtMs[sipKey] = now
+            } else {
+                Log.w(TAG, "keepalive OPTIONS failed account=${maskId(sipKey)} err=$err")
+                timedOutKeys.add(sipKey)
+            }
+        }
+        if (timedOutKeys.isNotEmpty()) {
+            recoverStreamAccounts(timedOutKeys, reason = "keepalive_timeout")
+        }
+    }
+
+    override fun onPushWakeup(targetExtension: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { onPushWakeup(targetExtension) }
+            return
+        }
+        if (shuttingDown) return
+        if (!engineStarted) {
+            if (storedOrder.any { it.enabled && it.hasCredential }) {
+                syncAccounts(storedOrder.toList(), registerNow = true)
+            }
+            return
+        }
+        Log.i(TAG, "push wakeup received target=${maskId(targetExtension)}")
+        refreshAndroidDns()
+        if (synchronized(callLock) { activeCall == null }) {
+            // Reset stale sockets without letting baresip burst-register all UAs at once;
+            // scheduleRegisterWave handles throttled registration immediately after.
+            runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = false) }
+            scheduleRegisterWave(managedAccounts.keys.toList())
+        }
+    }
+
+    override fun onNetworkChanged() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { onNetworkChanged() }
+            return
+        }
+        if (!engineStarted || shuttingDown) return
+        Log.i(TAG, "network changed; refreshing DNS and resetting baresip transports")
+        refreshAndroidDns()
+        val hasActive = synchronized(callLock) { activeCall != null }
+        if (hasActive) {
+            pendingRegRefreshAfterCall = true
+            runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = true) }
+        } else {
+            runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = false) }
+            scheduleRegisterWave(managedAccounts.keys.toList())
+        }
+    }
+
+    override fun unregisterAll() {
+        regWaveGen++
+        main.removeCallbacks(retryRunnable)
+        retryScheduled = false
+        for ((_, managed) in managedAccounts) {
+            runCatching { BaresipNative.nativeUaUnregister(managed.uaPtr) }
+        }
+        for (acc in storedOrder) {
+            regStates[acc.accountKey] = "unregistered"
+            regReasons[acc.accountKey] = null
+        }
+        emitAccountsSnapshot()
+        emitAggregateRegistration()
+    }
+
+    override fun accountsPayload(): List<Map<String, Any?>> = storedOrder.map { acc ->
+        acc.toFlutterMap(
+            registrationState = regStates[acc.accountKey] ?: "unregistered",
+            reason = regReasons[acc.accountKey],
+        )
+    }
+
+    override fun dial(number: String, accountKey: String?) {
+        if (!engineStarted) error("SIP 引擎尚未就绪")
+        synchronized(callLock) {
+            if (activeCall != null) error("当前已有通话正在进行")
+        }
+        val (cfg, targetAccount) = selectDialAccount(accountKey)
+            ?: error("没有可用的已注册 SIP 号码")
+        val cleanTarget = number.trim()
+        val destination = if (cleanTarget.startsWith("sip:", ignoreCase = true) ||
+            cleanTarget.startsWith("sips:", ignoreCase = true)
+        ) {
+            cleanTarget
+        } else {
+            "sip:$cleanTarget@${cfg.domain}"
+        }
+        Log.i(TAG, "dial target=${maskId(cleanTarget)} from=${maskId(cfg.displayNumber)}")
+        syncInitialCallAudioState()
+
+        val fromHeaderVal = if (cfg.multiplex && cfg.phoneNumber.isNotBlank()) {
+            cfg.phoneNumber.trim()
+        } else {
+            ""
+        }
+        runCatching {
+            BaresipNative.nativeUaSetCustomHeader(
+                targetAccount.uaPtr,
+                "X-SimHub-From-Number",
+                fromHeaderVal,
+            )
+        }
+
+        val call = ActiveBaresipCall(
+            uaPtr = targetAccount.uaPtr,
+            callPtr = 0L,
+            accountKey = cfg.accountKey,
+            incoming = false,
+        ).apply {
+            peer = cleanTarget
+            ownNumber = cfg.displayNumber
+            lineLabel = cfg.label.ifBlank { cfg.displayNumber }
+            phase = "dialing"
+        }
+        synchronized(callLock) {
+            if (activeCall != null) error("当前已有通话正在进行")
+            activeCall = call
+        }
+
+        val callPtr = BaresipNative.nativeDial(targetAccount.uaPtr, destination)
+        if (callPtr == 0L) {
+            synchronized(callLock) {
+                call.disconnected = true
+                if (activeCall?.callUid == call.callUid) activeCall = null
+            }
+            resetCallAudioState()
+            emit(
+                mapOf(
+                    "type" to "call",
+                    "call" to null,
+                    "reason" to "发起呼叫失败",
+                    "local_hangup" to false,
+                ),
+            )
+            error("发起呼叫失败")
+        }
+
+        val snapshot = synchronized(callLock) {
+            call.callPtr = callPtr
+            if (!call.disconnected && activeCall?.callUid == call.callUid) callEvent(call) else null
+        }
+        if (snapshot != null) emit(snapshot)
+    }
+
+    override fun answer(callId: String) {
+        val call = synchronized(callLock) { activeCall } ?: return
+        if (callId.isNotBlank() && call.callUid != callId) return
+        if (call.callPtr == 0L) return
+        BaresipNative.nativeAnswer(call.uaPtr, call.callPtr)
+    }
+
+    override fun hangup(callId: String?) {
+        val call = synchronized(callLock) {
+            val current = activeCall
+            current?.localHangupRequested = true
+            current
+        }
+        if (call == null) {
+            resetCallAudioState()
+            emit(
+                mapOf(
+                    "type" to "call",
+                    "call" to null,
+                    "reason" to "Force hangup",
+                    "local_hangup" to true,
+                ),
+            )
+            return
+        }
+        val scode = if (call.incoming && call.phase == "incoming") 603 else 0
+        val reason = if (scode == 603) "Decline" else ""
+        if (call.callPtr != 0L) {
+            runCatching {
+                BaresipNative.nativeHangup(call.uaPtr, call.callPtr, scode, reason)
+            }.onFailure { err ->
+                Log.w(TAG, "hangup failed: ${err.message}")
+                forceClearCall(call, reason = "Locally ended")
+                return
+            }
+            main.postDelayed({
+                forceClearCall(call, reason = "Hangup timeout")
+            }, 1500L)
+        } else {
+            forceClearCall(call, reason = "Locally ended")
+        }
+    }
+
+    override fun setMute(value: Boolean) {
+        muted = value
+        val callPtr = synchronized(callLock) { activeCall?.takeIf { !it.disconnected }?.callPtr ?: 0L }
+        if (callPtr != 0L) {
+            runCatching { BaresipNative.nativeSetMute(callPtr, value) }
+        }
+        val snapshot = synchronized(callLock) {
+            activeCall?.takeIf { !it.disconnected }?.let { callEvent(it) }
+        }
+        if (snapshot != null) emit(snapshot)
+    }
+
+    override fun setHold(value: Boolean) {
+        val call = synchronized(callLock) { activeCall?.takeIf { !it.disconnected } } ?: return
+        if (call.held == value || call.callPtr == 0L) return
+        val err = runCatching { BaresipNative.nativeSetHold(call.callPtr, value) }.getOrDefault(-1)
+        if (err != 0) {
+            Log.w(TAG, "setHold($value) failed err=$err")
+            return
+        }
+        val snapshot = synchronized(callLock) {
+            if (call.disconnected) null else {
+                call.held = value
+                callEvent(call)
+            }
+        }
+        if (snapshot != null) emit(snapshot)
+    }
+
+    override fun setAudioRoute(route: String) {
+        val normalized = AudioRouteHelper.normalizeRoute(route)
+        pendingUserAudioRoute = normalized
+        currentAudioRoute = normalized
+        emit(mapOf("type" to "audioRoute", "route" to normalized))
+        val snapshot = synchronized(callLock) {
+            activeCall?.takeIf { !it.disconnected }?.let { callEvent(it) }
+        }
+        if (snapshot != null) emit(snapshot)
+    }
+
+    override fun syncHardwareAudioRoute(route: String) {
+        val normalized = AudioRouteHelper.normalizeRoute(route)
+        if (pendingUserAudioRoute == normalized) {
+            pendingUserAudioRoute = null
+        }
+        if (currentAudioRoute != normalized) {
+            currentAudioRoute = normalized
+            emit(mapOf("type" to "audioRoute", "route" to normalized))
+            val snapshot = synchronized(callLock) {
+                activeCall?.takeIf { !it.disconnected }?.let { callEvent(it) }
+            }
+            if (snapshot != null) emit(snapshot)
+        }
+    }
+
+    override fun emitAudioRoutes(routes: List<Map<String, Any?>>) {
+        emit(mapOf("type" to "audioRoutes", "routes" to routes))
+    }
+
+    override fun resetCallAudioState() {
+        muted = false
+        currentAudioRoute = "earpiece"
+        pendingUserAudioRoute = null
+    }
+
+    override fun sendDtmf(digit: String) {
+        val ch = digit.trim().firstOrNull() ?: return
+        val callPtr = synchronized(callLock) { activeCall?.takeIf { !it.disconnected }?.callPtr ?: 0L }
+        if (callPtr != 0L) {
+            runCatching { BaresipNative.nativeSendDtmf(callPtr, ch) }
+        }
+    }
+
+    override fun dispose() {
+        shuttingDown = true
+        main.removeCallbacks(retryRunnable)
+        retryScheduled = false
+        val call = synchronized(callLock) {
+            val cur = activeCall
+            activeCall = null
+            cur
+        }
+        if (call != null && call.callPtr != 0L) {
+            runCatching { BaresipNative.nativeHangup(call.uaPtr, call.callPtr, 0, "") }
+        }
+        shutdownEngineOnly()
+        storedOrder.clear()
+        storedSnapshot = emptyList()
+        regStates.clear()
+        regReasons.clear()
+        shuttingDown = false
+    }
+
+    // ---- BaresipEventSink callbacks (invoked on native re_main thread) ----
+
+    override fun onUaEvent(eventType: String, uaPtr: Long, text: String) {
+        val sipKey = sipKeyByUaPtr[uaPtr] ?: return
+        main.post {
+            if (!managedAccounts.containsKey(sipKey)) return@post
+            when (eventType) {
+                "REGISTERING" -> {
+                    for (acc in storedOrder) {
+                        if (acc.enabled && acc.hasCredential && acc.sipTransportKey() == sipKey) {
+                            regStates[acc.accountKey] = "registering"
+                            regReasons[acc.accountKey] = null
+                        }
+                    }
+                    emitAccountsSnapshot()
+                    emitAggregateRegistration()
+                }
+                "REGISTER_OK" -> {
+                    keepAliveProbeSentAtMs.remove(sipKey)
+                    clearAuthRejection(sipKey)
+                    lastTransportActivityAtMs[sipKey] = SystemClock.elapsedRealtime()
+                    for (acc in storedOrder) {
+                        if (acc.enabled && acc.hasCredential && acc.sipTransportKey() == sipKey) {
+                            regStates[acc.accountKey] = "registered"
+                            regReasons[acc.accountKey] = null
+                        }
+                    }
+                    emitAccountsSnapshot()
+                    emitAggregateRegistration(code = 200, reason = "OK")
+                    if (!hasRetryableUnregisteredAccounts()) {
+                        main.removeCallbacks(retryRunnable)
+                        retryScheduled = false
+                        retryAttempt = 0
+                    }
+                }
+                "REGISTER_FAIL", "FALLBACK_FAIL" -> {
+                    keepAliveProbeSentAtMs.remove(sipKey)
+                    val code = parseLeadingSipCode(text)
+                    val reason = text.trim().ifBlank { "注册失败" }
+                    if (isPermanentAuthFailure(code)) {
+                        val count = (authRejectCounts[sipKey] ?: 0) + 1
+                        authRejectCounts[sipKey] = count
+                        if (count >= AUTH_COOLDOWN_THRESHOLD) {
+                            authCooldownUntilMs[sipKey] = SystemClock.elapsedRealtime() + AUTH_COOLDOWN_MS
+                            Log.w(
+                                TAG,
+                                "repeated SIP auth rejection account=${maskId(sipKey)} code=$code count=$count; cooling down ${AUTH_COOLDOWN_MS / 1000}s",
+                            )
+                        } else {
+                            Log.w(
+                                TAG,
+                                "transient SIP auth rejection account=${maskId(sipKey)} code=$code count=$count/$AUTH_COOLDOWN_THRESHOLD; will retry",
+                            )
+                        }
+                    }
+                    for (acc in storedOrder) {
+                        if (acc.enabled && acc.hasCredential && acc.sipTransportKey() == sipKey) {
+                            regStates[acc.accountKey] = "failed"
+                            regReasons[acc.accountKey] = reason
+                        }
+                    }
+                    emitAccountsSnapshot()
+                    emitAggregateRegistration(code = code.takeIf { it > 0 }, reason = reason)
+                    scheduleRetryIfNeeded()
+                }
+                "UNREGISTERING" -> {
+                    for (acc in storedOrder) {
+                        if (acc.sipTransportKey() == sipKey) {
+                            regStates[acc.accountKey] = "unregistered"
+                            regReasons[acc.accountKey] = null
+                        }
+                    }
+                    emitAccountsSnapshot()
+                    emitAggregateRegistration()
+                }
+            }
+        }
+    }
+
+    override fun onIncomingInvite(
+        uaPtr: Long,
+        sipCallId: String,
+        remoteUri: String,
+        headers: String,
+    ): Int {
+        val isBusy = synchronized(callLock) { activeCall != null }
+        if (isBusy) {
+            Log.i(TAG, "rejected incoming call with 486 while call is active")
+            return 486
+        }
+        val parsedHeaders = parseHeaders(headers)
+        val reasons = parseReasonHeaders(headers)
+        if (sipCallId.isNotBlank()) {
+            pendingInvites[sipCallId] = PendingInviteMeta(
+                uaPtr = uaPtr,
+                remoteUri = remoteUri,
+                headers = parsedHeaders,
+                reasons = reasons,
+            )
+        }
+        return 0
+    }
+
+    override fun onCallReasonHeaders(sipCallId: String, reasonsText: String) {
+        val cid = sipCallId.trim()
+        if (cid.isEmpty() || reasonsText.isBlank()) return
+        val parsed = parseReasonHeaders(reasonsText)
+        if (parsed.isEmpty()) return
+
+        synchronized(callLock) {
+            val cur = activeCall
+            if (cur != null && !cur.disconnected && (cur.sipCallId == cid || cur.sipCallId.isBlank())) {
+                for (reason in parsed) {
+                    if (!cur.sipReasons.contains(reason)) {
+                        cur.sipReasons.add(reason)
+                    }
+                }
+            }
+        }
+
+        if (observedReasonsByCallId.size >= MAX_TRACKED_REASON_CALLS && !observedReasonsByCallId.containsKey(cid)) {
+            observedReasonsByCallId.keys.firstOrNull()?.let { observedReasonsByCallId.remove(it) }
+        }
+        val bucket = observedReasonsByCallId.getOrPut(cid) { mutableListOf() }
+        synchronized(bucket) {
+            for (reason in parsed) {
+                if (!bucket.contains(reason)) {
+                    bucket.add(reason)
+                }
+            }
+        }
+    }
+
+    override fun onCallEvent(
+        eventType: String,
+        uaPtr: Long,
+        callPtr: Long,
+        sipCallId: String,
+        peerUri: String,
+        scode: Int,
+        text: String,
+    ) {
+        Log.i(TAG, "call event=$eventType code=$scode")
+        when (eventType) {
+            "CALL_INCOMING" -> handleIncomingCallCreated(uaPtr, callPtr, sipCallId, peerUri)
+            "CALL_OUTGOING" -> updateActiveCallPhase(callPtr, sipCallId, "dialing", peerUri)
+            "CALL_RINGING", "CALL_PROGRESS" -> updateActiveCallPhase(callPtr, sipCallId, "ringing", peerUri)
+            "CALL_ESTABLISHED" -> {
+                updateActiveCallPhase(callPtr, sipCallId, "active", peerUri)
+                if (muted && callPtr != 0L) {
+                    runCatching { BaresipNative.nativeSetMute(callPtr, true) }
+                }
+            }
+            "CALL_HOLD" -> updateActiveCallHold(callPtr, true)
+            "CALL_RESUME" -> updateActiveCallHold(callPtr, false)
+            "AUDIO_ERROR" -> {
+                Log.w(TAG, "baresip audio error: $text")
+            }
+            "CALL_CLOSED" -> {
+                val extraReasons = extractClosedEventReasons(sipCallId, text)
+                val call = synchronized(callLock) {
+                    val cur = activeCall
+                    if (cur != null && (cur.callPtr == callPtr || (sipCallId.isNotBlank() && cur.sipCallId == sipCallId))) {
+                        for (reason in extraReasons) {
+                            if (!cur.sipReasons.contains(reason)) {
+                                cur.sipReasons.add(reason)
+                            }
+                        }
+                        cur
+                    } else {
+                        null
+                    }
+                }
+                if (call != null) {
+                    val parsedCode = scode.takeIf { it > 0 } ?: parseLeadingSipCode(text).takeIf { it > 0 }
+                    forceClearCall(call, code = parsedCode, reason = text.trim().ifBlank { null })
+                }
+                if (sipCallId.isNotBlank()) {
+                    pendingInvites.remove(sipCallId)
+                    observedReasonsByCallId.remove(sipCallId)
+                }
+            }
+        }
+    }
+
+    override fun onOptionsResult(uaPtr: Long, err: Int, scode: Int) {
+        val sipKey = sipKeyByUaPtr[uaPtr] ?: return
+        main.post {
+            keepAliveProbeSentAtMs.remove(sipKey)
+            if (shuttingDown || !managedAccounts.containsKey(sipKey)) return@post
+            val alive = err == 0 && scode in 200..499 && scode != 408
+            if (alive) {
+                lastTransportActivityAtMs[sipKey] = SystemClock.elapsedRealtime()
+                return@post
+            }
+            Log.w(TAG, "keepalive OPTIONS error account=${maskId(sipKey)} err=$err scode=$scode")
+            if (synchronized(callLock) { activeCall != null }) {
+                pendingRegRefreshAfterCall = true
+                return@post
+            }
+            if (sipKey in registeredStreamSipKeys()) {
+                recoverStreamAccounts(listOf(sipKey), reason = "options_failed")
+            }
+        }
+    }
+
+    // ---- Internal helpers ----
+
+    private fun extractClosedEventReasons(sipCallId: String, text: String): List<String> {
+        val collected = LinkedHashSet<String>()
+        if (sipCallId.isNotBlank()) {
+            observedReasonsByCallId[sipCallId]?.let { bucket ->
+                synchronized(bucket) { collected.addAll(bucket) }
+            }
+        }
+        // baresip's call.c appends the first SIP Reason header value after a comma: "%s,%r"
+        val comma = text.indexOf(',')
+        if (comma >= 0 && comma + 1 < text.length) {
+            val candidate = text.substring(comma + 1).trim()
+            if (candidate.startsWith("SIP", ignoreCase = true) ||
+                candidate.startsWith("Q.850", ignoreCase = true)
+            ) {
+                collected.add(candidate)
+            }
+        }
+        return collected.toList()
+    }
+
+    private fun handleIncomingCallCreated(
+        uaPtr: Long,
+        callPtr: Long,
+        sipCallId: String,
+        peerUri: String,
+    ) {
+        val meta = if (sipCallId.isNotBlank()) pendingInvites.remove(sipCallId) else null
+        val sipKey = sipKeyByUaPtr[uaPtr]
+        val managed = sipKey?.let { managedBySipKey[it] }
+        val headers = meta?.headers ?: emptyMap()
+        val headerLineId = headers["x-simhub-line-id"]?.takeIf { it.isNotBlank() }
+        val headerPeer = headers["x-simhub-peer-number"]?.takeIf { it.isNotBlank() }
+        val headerOwn = headers["x-simhub-own-number"]?.takeIf { it.isNotBlank() }
+        val matchedStored = sipKey?.let { resolveInboundStoredAccount(it, headerOwn) } ?: managed?.stored
+        val ownNum = headerOwn ?: matchedStored?.displayNumber.orEmpty()
+        val rawRiskLevel = headers["x-simhub-risk-level"]?.trim()?.lowercase()
+        val parsedRiskLevel = when (rawRiskLevel) {
+            "warn", "suspect", "high_risk" -> rawRiskLevel
+            else -> null
+        }
+        val parsedRiskTag = if (parsedRiskLevel != null) {
+            headers["x-simhub-risk-tag"]?.trim()?.take(48)?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        val resolvedPeer = headerPeer
+            ?: parsePeer(peerUri.ifBlank { meta?.remoteUri.orEmpty() }, "未知来电")
+
+        val call = ActiveBaresipCall(
+            uaPtr = uaPtr,
+            callPtr = callPtr,
+            accountKey = matchedStored?.accountKey.orEmpty(),
+            incoming = true,
+        ).apply {
+            this.sipCallId = sipCallId
+            phase = "incoming"
+            peer = resolvedPeer
+            ownNumber = ownNum
+            lineLabel = matchedStored?.label?.ifBlank { ownNum } ?: ownNum
+            lineId = headerLineId
+            transferSource = headers["x-simhub-transfer"]?.takeIf { it.isNotBlank() }
+            transferReason = headers["x-simhub-transfer-reason"]?.takeIf { it.isNotBlank() }
+            riskLevel = parsedRiskLevel
+            riskTag = parsedRiskTag
+            gatewayCallId = headers["x-simhub-call-id"]?.takeIf { it.isNotBlank() }
+            if (meta != null && meta.reasons.isNotEmpty()) {
+                sipReasons.addAll(meta.reasons)
+            }
+            if (sipCallId.isNotBlank()) {
+                observedReasonsByCallId[sipCallId]?.let { bucket ->
+                    synchronized(bucket) {
+                        for (reason in bucket) {
+                            if (!sipReasons.contains(reason)) sipReasons.add(reason)
+                        }
+                    }
+                }
+            }
+        }
+
+        val accepted = synchronized(callLock) {
+            if (activeCall != null) {
+                false
+            } else {
+                activeCall = call
+                true
+            }
+        }
+        if (!accepted) {
+            runCatching { BaresipNative.nativeHangup(uaPtr, callPtr, 486, "Busy Here") }
+            return
+        }
+        syncInitialCallAudioState()
+        emit(callEvent(call))
+    }
+
+    private fun updateActiveCallPhase(
+        callPtr: Long,
+        sipCallId: String,
+        nextPhase: String,
+        peerUri: String,
+    ) {
+        val snapshot = synchronized(callLock) {
+            val cur = activeCall ?: return@synchronized null
+            if (cur.disconnected) return@synchronized null
+            if (cur.callPtr != 0L && cur.callPtr != callPtr) return@synchronized null
+            cur.callPtr = callPtr
+            if (sipCallId.isNotBlank()) {
+                cur.sipCallId = sipCallId
+                observedReasonsByCallId[sipCallId]?.let { bucket ->
+                    synchronized(bucket) {
+                        for (reason in bucket) {
+                            if (!cur.sipReasons.contains(reason)) cur.sipReasons.add(reason)
+                        }
+                    }
+                }
+            }
+            cur.phase = nextPhase
+            val parsedPeer = parsePeer(peerUri, "")
+            if (cur.incoming) {
+                if (cur.peer.isBlank() && parsedPeer.isNotBlank() && parsedPeer != "gateway") {
+                    cur.peer = parsedPeer
+                }
+            } else if (parsedPeer.isNotBlank()) {
+                cur.peer = parsedPeer
+            }
+            if (nextPhase == "active" && cur.answeredAt == null) {
+                cur.answeredAt = Instant.now().toString()
+            }
+            callEvent(cur)
+        }
+        if (snapshot != null) emit(snapshot)
+    }
+
+    private fun updateActiveCallHold(callPtr: Long, held: Boolean) {
+        val snapshot = synchronized(callLock) {
+            val cur = activeCall ?: return@synchronized null
+            if (cur.disconnected || cur.callPtr != callPtr) return@synchronized null
+            cur.held = held
+            callEvent(cur)
+        }
+        if (snapshot != null) emit(snapshot)
+    }
+
+    private fun forceClearCall(call: ActiveBaresipCall, code: Int? = null, reason: String? = null) {
+        var localHangup = false
+        var reasonsSnapshot: List<String> = emptyList()
+        var hadRinging = false
+        val cleared = synchronized(callLock) {
+            if (call.disconnected) {
+                if (activeCall?.callUid == call.callUid) activeCall = null
+                false
+            } else {
+                call.disconnected = true
+                if (activeCall?.callUid == call.callUid) activeCall = null
+                localHangup = call.localHangupRequested
+                reasonsSnapshot = call.sipReasons.toList()
+                hadRinging = call.phase == "ringing"
+                true
+            }
+        }
+        if (!cleared) return
+        if (call.sipCallId.isNotBlank()) {
+            observedReasonsByCallId.remove(call.sipCallId)
+        }
+        resetCallAudioState()
+        val payload = mutableMapOf<String, Any?>(
+            "type" to "call",
+            "call" to null,
+            "local_hangup" to localHangup,
+            "sip_reasons" to reasonsSnapshot,
+            "peer" to call.peer,
+            "direction" to if (call.incoming) "incoming" else "outgoing",
+            "had_ringing" to hadRinging,
+        )
+        if (code != null) payload["code"] = code
+        if (!reason.isNullOrBlank()) payload["reason"] = reason
+        emit(payload)
+
+        main.post {
+            if (pendingRegRefreshAfterCall && !shuttingDown && synchronized(callLock) { activeCall == null }) {
+                pendingRegRefreshAfterCall = false
+                val streamKeys = registeredStreamSipKeys()
+                if (streamKeys.isNotEmpty()) {
+                    scheduleRegisterWave(streamKeys)
+                }
+            }
+        }
+    }
+
+    private fun ensureEngine(nullAudio: Boolean, allowSelfSignedTls: Boolean) {
+        if (engineStarted) return
+        BaresipNative.ensureLoaded()
+        engineVerifyServer = !allowSelfSignedTls
+        engineNullAudio = nullAudio
+
+        val caFile = exportAndroidSystemCAs()
+        val configText = buildBaresipConfig(
+            caFile = caFile,
+            verifyServer = engineVerifyServer,
+            nullAudio = nullAudio,
+        )
+        val err = BaresipNative.nativeStart(configText, this)
+        if (err != 0) {
+            error("baresip engine startup failed: $err")
+        }
+        engineStarted = true
+        refreshAndroidDns()
+        Log.i(TAG, "baresip started verifyServer=$engineVerifyServer nullAudio=$nullAudio")
+    }
+
+    private fun shutdownEngineOnly() {
+        if (!engineStarted) return
+        regWaveGen++
+        for ((_, managed) in managedAccounts) {
+            runCatching { BaresipNative.nativeUaUnregister(managed.uaPtr) }
+            runCatching { BaresipNative.nativeUaDestroy(managed.uaPtr) }
+        }
+        managedAccounts.clear()
+        managedBySipKey.clear()
+        sipKeyByUaPtr.clear()
+        pendingInvites.clear()
+        observedReasonsByCallId.clear()
+        lastTransportActivityAtMs.clear()
+        keepAliveProbeSentAtMs.clear()
+        runCatching { BaresipNative.nativeStop() }
+        engineStarted = false
+    }
+
+    private fun createManagedAccount(
+        sipKey: String,
+        acc: StoredSipAccount,
+        group: List<StoredSipAccount>,
+    ): Boolean {
+        val aor = buildAccountAor(acc)
+        val uaPtr = BaresipNative.nativeUaAlloc(aor)
+        if (uaPtr == 0L) {
+            for (member in group) {
+                regStates[member.accountKey] = "failed"
+                regReasons[member.accountKey] = "账号初始化失败"
+            }
+            return false
+        }
+        val managed = ManagedBaresipAccount(
+            stored = acc,
+            signature = acc.configSignature(),
+            uaPtr = uaPtr,
+        )
+        managedAccounts[sipKey] = managed
+        managedBySipKey[sipKey] = managed
+        sipKeyByUaPtr[uaPtr] = sipKey
+        for (member in group) {
+            regStates[member.accountKey] = "unregistered"
+            regReasons[member.accountKey] = null
+        }
+        return true
+    }
+
+    private fun buildAccountAor(acc: StoredSipAccount): String {
+        val authUser = acc.authUsername.ifBlank { acc.username }
+        val authPass = if (acc.ha1.isNotBlank()) {
+            "ha1:${acc.ha1.lowercase()}"
+        } else {
+            acc.password
+        }
+        val normalizedReg = normalizeRegistrar(acc.registrarUri, acc.transport)
+        val outbound = proxyUri(normalizedReg)
+        val mediaEnc = when (acc.srtp.lowercase()) {
+            "disabled", "none" -> ""
+            "optional" -> ";mediaenc=srtp"
+            else -> ";mediaenc=srtp-mand"
+        }
+        val regInt = acc.registrationExpiresSec.coerceAtLeast(60)
+        return buildString {
+            append("<sip:${acc.username}@${acc.domain}>")
+            append(";auth_user=${quoteAorParam(authUser)}")
+            append(";auth_pass=${quoteAorParam(authPass)}")
+            append(";outbound=\"$outbound\"")
+            append(";regint=$regInt")
+            append(";answermode=manual")
+            append(";audio_codecs=opus/48000/2,PCMU/8000/1,PCMA/8000/1")
+            append(mediaEnc)
+        }
+    }
+
+    private fun buildBaresipConfig(
+        caFile: File?,
+        verifyServer: Boolean,
+        nullAudio: Boolean,
+    ): String {
+        val useAaudio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        val audioDriver = if (useAaudio) "aaudio" else "opensles"
+        val sb = StringBuilder()
+        sb.appendLine("poll_method epoll")
+        sb.appendLine("sip_listen 0.0.0.0:0")
+        sb.appendLine("sip_verify_server ${if (verifyServer) "yes" else "no"}")
+        if (caFile != null && caFile.isFile) {
+            sb.appendLine("sip_cafile ${caFile.absolutePath}")
+        }
+        sb.appendLine("dns_getaddrinfo yes")
+        sb.appendLine("call_accept no")
+        if (!nullAudio) {
+            sb.appendLine("audio_player $audioDriver,default")
+            sb.appendLine("audio_source $audioDriver,default")
+        }
+        sb.appendLine("audio_srate 16000")
+        sb.appendLine("audio_channels 1")
+        sb.appendLine("opus_bitrate 24000")
+        sb.appendLine("opus_inbandfec yes")
+        sb.appendLine("opus_dtx no")
+        sb.appendLine("module account")
+        sb.appendLine("module auconv")
+        sb.appendLine("module auresamp")
+        sb.appendLine("module g711")
+        sb.appendLine("module opus")
+        sb.appendLine("module srtp")
+        if (!nullAudio) {
+            sb.appendLine("module $audioDriver")
+        }
+        sb.appendLine("module uuid")
+        return sb.toString()
+    }
+
+    private fun exportAndroidSystemCAs(): File? {
+        val ctx = PhoneRuntime.context ?: return null
+        return runCatching {
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            tmf.init(null as KeyStore?)
+            val pem = StringBuilder()
+            var count = 0
+            for (tm in tmf.trustManagers) {
+                if (tm !is X509TrustManager) continue
+                for (cert in tm.acceptedIssuers) {
+                    val b64 = Base64.encodeToString(cert.encoded, Base64.NO_WRAP)
+                    pem.append("-----BEGIN CERTIFICATE-----\n")
+                    var i = 0
+                    while (i < b64.length) {
+                        val end = minOf(i + 64, b64.length)
+                        pem.append(b64, i, end).append('\n')
+                        i = end
+                    }
+                    pem.append("-----END CERTIFICATE-----\n")
+                    count++
+                }
+            }
+            if (count == 0) return null
+            val out = File(ctx.filesDir, "baresip_ca.pem")
+            out.writeText(pem.toString(), Charsets.UTF_8)
+            Log.i(TAG, "exported $count Android system CA certs to baresip_ca.pem")
+            out
+        }.onFailure { err ->
+            Log.w(TAG, "failed to export Android system CAs: ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun refreshAndroidDns() {
+        if (!engineStarted) return
+        val ctx = PhoneRuntime.context ?: return
+        val servers = runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val network = cm?.activeNetwork
+            val props = if (network != null) cm.getLinkProperties(network) else null
+            props?.dnsServers?.mapNotNull { it.hostAddress?.substringBefore('%') } ?: emptyList()
+        }.getOrDefault(emptyList())
+        if (servers.isNotEmpty()) {
+            BaresipNative.nativeSetDnsServers(servers.toTypedArray())
+        }
+    }
+
+    private fun scheduleRegisterWave(sipKeys: List<String>) {
+        val unique = sipKeys.distinct().filter { managedAccounts.containsKey(it) }
+        if (unique.isEmpty()) return
+        val gen = ++regWaveGen
+        var offset = 0L
+        for (chunk in unique.chunked(REGISTER_WAVE_BATCH_SIZE)) {
+            main.postDelayed({
+                if (gen != regWaveGen || shuttingDown || !engineStarted) return@postDelayed
+                for (sipKey in chunk) {
+                    val managed = managedAccounts[sipKey] ?: continue
+                    val err = runCatching { BaresipNative.nativeUaRegister(managed.uaPtr) }.getOrDefault(-1)
+                    if (err != 0) {
+                        for (acc in storedOrder) {
+                            if (acc.sipTransportKey() == sipKey) {
+                                regStates[acc.accountKey] = "failed"
+                                regReasons[acc.accountKey] = "注册发送失败 ($err)"
+                            }
+                        }
+                    }
+                }
+                emitAccountsSnapshot()
+                emitAggregateRegistration()
+            }, offset)
+            offset += REGISTER_WAVE_INTERVAL_MS
+        }
+    }
+
+    private fun recoverStreamAccounts(sipKeys: List<String>, reason: String) {
+        val unique = sipKeys.distinct().filter { managedAccounts.containsKey(it) }
+        if (unique.isEmpty() || !engineStarted || shuttingDown) return
+        Log.i(TAG, "recovering ${unique.size} stream SIP account(s) reason=$reason")
+        refreshAndroidDns()
+        runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = false) }
+        scheduleRegisterWave(unique)
+    }
+
+    private fun registeredStreamSipKeys(): List<String> {
+        return managedAccounts.entries.mapNotNull { (sipKey, managed) ->
+            val transport = managed.stored.transport.lowercase()
+            if (transport != "tls" && transport != "tcp") return@mapNotNull null
+            val group = storedOrder.filter { it.enabled && it.hasCredential && it.sipTransportKey() == sipKey }
+            if (group.any { regStates[it.accountKey] == "registered" }) sipKey else null
+        }
+    }
+
+    private fun hasRetryableUnregisteredAccounts(): Boolean {
+        return managedAccounts.keys.any { sipKey ->
+            if (isAuthInCooldown(sipKey)) return@any false
+            val group = storedOrder.filter { it.enabled && it.hasCredential && it.sipTransportKey() == sipKey }
+            group.isNotEmpty() && group.any { regStates[it.accountKey] != "registered" }
+        }
+    }
+
+    private fun scheduleRetryIfNeeded() {
+        if (retryScheduled || shuttingDown || !hasRetryableUnregisteredAccounts()) return
+        val baseDelay = retryDelaysMs[minOf(retryAttempt, retryDelaysMs.lastIndex)]
+        val jitter = kotlin.random.Random.nextLong(0L, (baseDelay / 5L).coerceAtLeast(1L))
+        val delay = baseDelay + jitter
+        retryAttempt = minOf(retryAttempt + 1, retryDelaysMs.lastIndex)
+        retryScheduled = true
+        Log.i(TAG, "scheduling SIP registration retry in ${delay}ms (attempt=$retryAttempt)")
+        main.postDelayed(retryRunnable, delay)
+    }
+
+    private fun isPermanentAuthFailure(code: Int): Boolean = code == 401 || code == 403 || code == 404
+
+    private fun isAuthInCooldown(sipKey: String): Boolean {
+        val until = authCooldownUntilMs[sipKey] ?: return false
+        if (SystemClock.elapsedRealtime() >= until) {
+            authCooldownUntilMs.remove(sipKey)
+            authRejectCounts.remove(sipKey)
+            return false
+        }
+        return true
+    }
+
+    private fun clearAuthRejection(sipKey: String) {
+        authRejectCounts.remove(sipKey)
+        authCooldownUntilMs.remove(sipKey)
+    }
+
+    private fun clearAllAuthRejections() {
+        authRejectCounts.clear()
+        authCooldownUntilMs.clear()
+    }
+
+    private fun selectDialAccount(accountKey: String?): Pair<StoredSipAccount, ManagedBaresipAccount>? {
+        fun resolveRegistered(acc: StoredSipAccount?): Pair<StoredSipAccount, ManagedBaresipAccount>? {
+            if (acc == null || !acc.enabled || !acc.hasCredential) return null
+            if (regStates[acc.accountKey] != "registered") return null
+            val managed = managedAccounts[acc.sipTransportKey()] ?: return null
+            return acc to managed
+        }
+        if (!accountKey.isNullOrBlank()) {
+            resolveRegistered(storedOrder.firstOrNull { it.accountKey == accountKey })?.let { return it }
+        }
+        resolveRegistered(storedOrder.firstOrNull { it.isDefault })?.let { return it }
+        for (acc in storedOrder) {
+            resolveRegistered(acc)?.let { return it }
+        }
+        return null
+    }
+
+    private fun resolveInboundStoredAccount(sipKey: String, ownNumber: String?): StoredSipAccount? {
+        val candidates = storedSnapshot.filter { it.sipTransportKey() == sipKey }
+        if (candidates.isEmpty()) return null
+        if (!ownNumber.isNullOrBlank()) {
+            val clean = ownNumber.trim()
+            val digits = clean.removePrefix("+")
+            candidates.firstOrNull {
+                val p = it.phoneNumber.trim()
+                p.isNotEmpty() && (p == clean || p.removePrefix("+") == digits)
+            }?.let { return it }
+        }
+        return candidates.firstOrNull { it.enabled } ?: candidates.first()
+    }
+
+    private fun syncInitialCallAudioState() {
+        muted = false
+        pendingUserAudioRoute = null
+        currentAudioRoute = PhoneRuntime.telecomConnection?.currentSystemRoute()
+            ?: PhoneRuntime.context?.let { AudioRouteHelper.currentRoute(it) }
+            ?: "earpiece"
+    }
+
+    private fun quoteAorParam(raw: String): String {
+        val escaped = raw.replace("\\", "\\\\").replace("\"", "\\\"")
+        return "\"$escaped\""
+    }
+
+    private fun normalizeRegistrar(raw: String, transport: String): String {
+        var cleaned = raw.trim()
+        if (cleaned.startsWith("<") && cleaned.endsWith(">")) {
+            cleaned = cleaned.substring(1, cleaned.length - 1).trim()
+        }
+        if (!cleaned.startsWith("sip:", ignoreCase = true) &&
+            !cleaned.startsWith("sips:", ignoreCase = true)
+        ) {
+            cleaned = "sip:$cleaned"
+        }
+        val base = cleaned.substringBefore(';')
+        val hasTransport = cleaned.contains("transport=", ignoreCase = true)
+        return if (hasTransport) cleaned else "$base;transport=$transport"
+    }
+
+    private fun proxyUri(registrar: String): String {
+        val base = registrar.substringBefore(';')
+        val transport = registrar.substringAfter("transport=", "").substringBefore(';')
+        return if (transport.isBlank()) "$base;lr" else "$base;lr;transport=$transport"
+    }
+
+    private fun parseLeadingSipCode(text: String): Int {
+        val match = Regex("""\b([1-6]\d{2})\b""").find(text) ?: return 0
+        return match.groupValues[1].toIntOrNull() ?: 0
+    }
+
+    private fun parseHeaders(wholeMsg: String): Map<String, String> {
+        if (wholeMsg.isBlank()) return emptyMap()
+        val result = HashMap<String, String>()
+        for (line in wholeMsg.lineSequence()) {
+            val colon = line.indexOf(':')
+            if (colon <= 0) continue
+            val name = line.substring(0, colon).trim().lowercase()
+            val value = line.substring(colon + 1).trim()
+            if (name.startsWith("x-simhub-")) {
+                result[name] = value
+            }
+        }
+        return result
+    }
+
+    private fun parseReasonHeaders(wholeMsg: String): List<String> {
+        if (wholeMsg.isBlank()) return emptyList()
+        val reasons = mutableListOf<String>()
+        for (rawLine in wholeMsg.split('\n')) {
+            val line = rawLine.trimEnd('\r').trim()
+            if (line.startsWith("reason:", ignoreCase = true)) {
+                val value = line.substringAfter(':', "").trim()
+                if (value.isNotEmpty()) reasons.add(value)
+            }
+        }
+        return reasons
+    }
+
+    private fun parsePeer(remoteUri: String, fallback: String): String {
+        val value = remoteUri.substringAfter("sip:", remoteUri)
+        return value.substringBefore("@").substringBefore(";").substringBefore(">").ifBlank { fallback }
+    }
+
+    private fun maskId(value: String): String {
+        val clean = value.trim()
+        if (clean.length <= 5) return "***"
+        return "${clean.take(3)}***${clean.takeLast(2)}"
+    }
+
+    private fun emitAccountsSnapshot() {
+        emit(mapOf("type" to "accounts", "accounts" to accountsPayload()))
+    }
+
+    private fun emitAggregateRegistration(code: Int? = null, reason: String? = null) {
+        val state = when {
+            regStates.values.any { it == "registered" } -> "registered"
+            regStates.values.any { it == "registering" } -> "registering"
+            regStates.values.any { it == "failed" } -> "failed"
+            else -> "unregistered"
+        }
+        val map = mutableMapOf<String, Any?>("type" to "registration", "state" to state)
+        if (code != null) map["code"] = code
+        if (!reason.isNullOrBlank()) map["reason"] = reason
+        emit(map)
+    }
+
+    private fun callEvent(call: ActiveBaresipCall): Map<String, Any?> {
+        return mapOf(
+            "type" to "call",
+            "call" to mapOf(
+                "id" to call.callUid,
+                "peer" to call.peer,
+                "direction" to if (call.incoming) "incoming" else "outgoing",
+                "phase" to call.phase,
+                "line_label" to call.lineLabel.ifBlank { call.ownNumber.ifBlank { "本机出局" } },
+                "started_at" to call.startedAt,
+                "answered_at" to call.answeredAt,
+                "muted" to muted,
+                "speaker_on" to (currentAudioRoute == "speaker"),
+                "account_key" to call.accountKey,
+                "own_number" to call.ownNumber,
+                "held" to call.held,
+                "line_id" to call.lineId,
+                "transfer_source" to call.transferSource,
+                "transfer_reason" to call.transferReason,
+                "risk_level" to call.riskLevel,
+                "risk_tag" to call.riskTag,
+                "gateway_call_id" to call.gatewayCallId,
+            ),
+        )
+    }
+
+    private fun emit(event: Map<String, Any?>) {
+        main.post { emitEvent(event) }
+    }
+}

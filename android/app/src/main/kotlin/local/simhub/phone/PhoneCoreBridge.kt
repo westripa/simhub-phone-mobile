@@ -427,16 +427,16 @@ class PhoneCoreBridge(
             }
     }
 
-    private fun ensureCore(): PjsipCore {
+    private fun ensureCore(): local.simhub.phone.sip.NativeSipCore {
         val existing = PhoneRuntime.core
         if (existing != null) return existing
-        val created = PjsipCore(PhoneRuntime::onCoreEvent)
+        val created = local.simhub.phone.sip.SipCoreFactory.create(PhoneRuntime::onCoreEvent)
         PhoneRuntime.core = created
         return created
     }
 
-    private fun requireCore(): PjsipCore =
-        PhoneRuntime.core ?: throw IllegalStateException("PJSIP core is not initialized")
+    private fun requireCore(): local.simhub.phone.sip.NativeSipCore =
+        PhoneRuntime.core ?: throw IllegalStateException("SIP core is not initialized")
 
     private fun requireContext(): Context =
         PhoneRuntime.context ?: throw IllegalStateException("application context is not set")
