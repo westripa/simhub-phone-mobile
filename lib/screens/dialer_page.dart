@@ -252,6 +252,8 @@ class DialerPage extends StatelessWidget {
               padding: const EdgeInsets.only(top: 8),
               child: Text(
                 () {
+                  final access = lineAccessMessages[line.access];
+                  if (access != null) return access;
                   final errText = formatRegistrationError(line.reason);
                   return '主叫状态为${line.statusLabel}${errText != null ? '（$errText）' : ''}';
                 }(),

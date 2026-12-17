@@ -70,6 +70,7 @@ internal class OutgoingDial(
 
     fun dial(): Boolean {
         try {
+            local.simhub.phone.mobile.DeviceAccess.blocked(accountKey)?.let { throw DialFailure(it) }
             val core = PhoneRuntime.core ?: throw DialFailure("CORE_UNAVAILABLE")
             core.dial(number, accountKey)
         } catch (error: Exception) {

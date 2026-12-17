@@ -118,6 +118,7 @@ class PhoneCoreBridge(
                     result.success(null)
                 }
                 "register" -> {
+                    local.simhub.phone.mobile.DeviceAccess.refresh()
                     val ctx = requireContext()
                     val stored = PhoneAccountStore.loadAll(ctx)
                     val core = ensureCore()
@@ -130,6 +131,10 @@ class PhoneCoreBridge(
                 }
                 "unregister" -> {
                     PhoneRuntime.core?.unregisterAll()
+                    result.success(null)
+                }
+                "reportDialFailure" -> {
+                    local.simhub.phone.mobile.DeviceAccess.report(call)
                     result.success(null)
                 }
                 "dial" -> {

@@ -1,6 +1,19 @@
 import '../core/phone_core.dart';
 import '../models/phone_models.dart';
 
+const lineAccessMessages = <String, String>{
+  'ACCOUNT_DISABLED': '账号已停用',
+  'OUTBOUND_NUMBER_NOT_BOUND': '主叫号码未绑定',
+  'OUTBOUND_NOT_ALLOWED': '未开通外呼权限',
+  'BINDING_EXPIRED': '号码授权已过期',
+  'LINE_SUSPENDED': '线路已停用',
+  'LINE_OFFLINE': '线路离线',
+  'LINE_BUSY': '线路忙',
+  'SYNC_PENDING': '正在核对授权',
+  'SYNC_UNAVAILABLE': '授权暂未确认',
+  'SYNC_REVOKED': '配网凭据已失效',
+};
+
 const _dialMessages = <String, String>{
   'TELECOM_REJECTED': '系统未允许发起呼叫，请检查是否已有其他通话或通话权限受限。',
   'TELECOM_TIMEOUT': '系统建立呼叫超时，请检查通话权限后重试。',
@@ -91,7 +104,7 @@ final _q850CauseRe = RegExp(
 );
 final _upstreamSipRe = RegExp(r'^UPSTREAM_SIP_(\d{3})$');
 
-String? _extractReasonToken(List<String> sipReasons) {
+String? sipReasonToken(List<String> sipReasons) {
   for (final header in sipReasons) {
     final m = _reasonTokenRe.firstMatch(header);
     if (m != null) return m.group(1)?.toUpperCase();
@@ -194,7 +207,7 @@ String? formatRegistrationError(String? raw) {
   bool isWarning,
 }) describeCallEnd({required CoreCall finished, CallEndInfo? info}) {
   final reasons = info?.sipReasons ?? const [];
-  final token = _extractReasonToken(reasons);
+  final token = sipReasonToken(reasons);
   final q850 = _extractQ850Cause(reasons);
   final code = info?.code;
 
@@ -281,6 +294,30 @@ String? formatRegistrationError(String? raw) {
     );
   }
 
+  final rejection = switch (token ?? info?.failureCode) {
+    'ACCOUNT_DISABLED' => ('账号已停用', '请联系管理员确认设备账号状态。'),
+    'OUTBOUND_NUMBER_NOT_BOUND' => ('主叫号码未绑定', '所选主叫已不在授权列表，请切换主叫或联系管理员重新绑定。'),
+    'OUTBOUND_NOT_ALLOWED' => ('未开通外呼权限', '当前主叫没有外呼权限，请切换主叫或联系管理员。'),
+    'BINDING_EXPIRED' => ('号码授权已过期', '请联系管理员续期或重新配网。'),
+    'MISSING_GATEWAY_ACCOUNT' => ('网关未识别账号', '请检查账号注册状态，若持续失败请联系管理员。'),
+    'ENGINE_UNAUTHORIZED' => ('上游线路鉴权失败', '请联系管理员检查上游线路服务授权。'),
+    'OUTBOUND_NUMBER_REQUIRED' => ('未指定主叫', '请重新选择主叫号码。'),
+    'DESTINATION_FORBIDDEN' => ('被叫受限', '拨号规则不允许呼叫这个目标。'),
+    'LINE_OFFLINE' => ('线路离线', '请等待线路恢复或切换其他主叫。'),
+    'LINE_BUSY' => ('线路忙', '请稍后再拨。'),
+    'SYNC_REVOKED' => ('配网凭据已失效', '请重新扫码配网。'),
+    'SYNC_UNAVAILABLE' || 'SYNC_PENDING' => ('暂时无法核对授权', '请检查网络，等待同步完成后再拨。'),
+    _ => null,
+  };
+  if (rejection != null) {
+    return (
+      outcome: CallOutcome.failed,
+      noticeTitle: rejection.$1,
+      noticeMessage: rejection.$2,
+      recordReason: rejection.$2,
+      isWarning: false,
+    );
+  }
   switch (token) {
     case 'CARRIER_BUSY':
       return (
@@ -496,13 +533,11 @@ String? formatRegistrationError(String? raw) {
         isWarning: false,
       );
     case 'FORBIDDEN':
-    case 'MISSING_GATEWAY_ACCOUNT':
-    case 'ENGINE_UNAUTHORIZED':
       return (
         outcome: CallOutcome.failed,
-        noticeTitle: '无拨号权限',
-        noticeMessage: '当前账号无权拨打该号码。',
-        recordReason: '当前账号无权拨打该号码。',
+        noticeTitle: '外呼授权未通过',
+        noticeMessage: '请核对所选主叫的外呼授权和拨号规则。',
+        recordReason: '外呼授权未通过。',
         isWarning: false,
       );
   }

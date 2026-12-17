@@ -470,7 +470,7 @@ class _NumbersPageState extends State<NumbersPage> {
                         if (accounts.isNotEmpty && !ctrl.demoMode) ...[
                           const SizedBox(width: 8),
                           Text(
-                            '${ctrl.onlineCount}/${accounts.where((a) => a.enabled).length} 在线',
+                            '${ctrl.onlineCount}/${accounts.where((a) => a.enabled).length} SIP 已注册',
                             style: Theme.of(context).textTheme.bodySmall?.copyWith(
                                   color: colors.primary,
                                   fontWeight: FontWeight.w600,
@@ -890,7 +890,10 @@ class _AccountTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final (statusText, statusColor) = switch (account.registration) {
+    final access = lineAccessMessages[account.access];
+    final (statusText, statusColor) = access != null
+        ? (access, colors.error)
+        : switch (account.registration) {
       CoreRegistration.registered => ('在线', colors.primary),
       CoreRegistration.registering => ('连接中', colors.tertiary),
       CoreRegistration.failed => ('异常', colors.error),
@@ -903,6 +906,8 @@ class _AccountTile extends StatelessWidget {
       if (account.label.trim().isNotEmpty) account.label.trim(),
       normalizeAccountGroup(account.group),
       statusText,
+      if (access != null && account.registration == CoreRegistration.registered)
+        'SIP 已注册',
     ];
     final formattedReason = formatRegistrationError(account.reason);
     final subtitle = (formattedReason != null && formattedReason.isNotEmpty)

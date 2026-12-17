@@ -67,6 +67,25 @@ class _PendingDialCore extends FakePhoneCore {
 }
 
 void main() {
+  test('revoked explicit caller blocks just that line even when SIP stays registered', () async {
+    final core = FakePhoneCore(initialAccounts: [
+      _sampleAccount(username: 'sample-a'),
+      _sampleAccount(username: 'sample-b'),
+    ]);
+    final phone = PhoneController(core: core, history: []);
+    addTearDown(phone.dispose);
+    await phone.start();
+    phone.setNumber('+1234');
+    await phone.dial();
+    core.simulateRemoteEnd(code: 403, sipReasons: const [
+      'SIP;cause=403;text="OUTBOUND_NUMBER_NOT_BOUND"',
+    ]);
+    expect(phone.callNotice?.title, '主叫号码未绑定');
+    expect(phone.canDial, isFalse);
+    expect(phone.lines.last.canDial, isTrue);
+    expect(phone.history.single.peer, '+1234');
+  });
+
   test('dial feedback: Telecom refusal preserves the target and records one safe failure', () async {
     final core = _PendingDialCore();
     final store = _MemoryHistoryStore();

@@ -27,7 +27,14 @@ class ProvisionedAccountChoice {
     this.label,
     this.group,
     this.multiplex = false,
+    this.syncOrigin,
+    this.syncToken,
+    this.syncKey,
   });
+
+  final String? syncOrigin;
+  final String? syncToken;
+  final String? syncKey;
 
   final int slot;
   final String username;
@@ -162,6 +169,9 @@ class ProvisioningImportResult {
             enabled: true,
             allowSelfSignedTls: allowSelfSignedTls,
             multiplex: acc.multiplex,
+            syncOrigin: acc.syncOrigin,
+            syncToken: acc.syncToken,
+            syncKey: acc.syncKey,
           );
         }(),
     ];
@@ -269,6 +279,14 @@ Future<ProvisioningImportResult> fetchProvisioningUrl(
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw FormatException('拉取配网失败（HTTP ${response.statusCode}）。');
     }
+    // Only a verified HTTPS bootstrap may designate the sync origin. Never
+    // follow a token endpoint supplied in pasted JSON or a redirect.
+    if (jsonUri.scheme == 'https' && jsonUri.userInfo.isEmpty &&
+        response.redirects.isEmpty &&
+        !(allowSelfSignedLan && isPrivateLanHost(jsonUri.host)) &&
+        body.trimLeft().startsWith('{')) {
+      return _parseJsonProvisioning(body, origin: jsonUri.origin);
+    }
     return parseProvisioningPayload(body);
   } on TlsException {
     throw const FormatException(
@@ -340,7 +358,7 @@ Uri _validateProvisioningUri(String rawUrl) {
   return uri;
 }
 
-ProvisioningImportResult _parseJsonProvisioning(String raw) {
+ProvisioningImportResult _parseJsonProvisioning(String raw, {String? origin}) {
   final decoded = jsonDecode(raw);
   if (decoded is! Map) {
     throw const FormatException('配网 JSON 顶层结构必须是对象。');
@@ -383,6 +401,9 @@ ProvisioningImportResult _parseJsonProvisioning(String raw) {
           label: _cleanText(item['label'] ?? decoded['label']),
           group: _cleanText(item['group']),
           multiplex: topMultiplex || item['multiplex'] == true,
+          syncOrigin: topMultiplex ? origin : null,
+          syncToken: origin == null ? null : _cleanText(decoded['sync_token']),
+          syncKey: origin == null ? null : _cleanText(item['sync_key']),
         ),
       );
     }

@@ -152,6 +152,7 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : local.simh
     }
 
     override fun syncAccounts(accounts: List<StoredSipAccount>, registerNow: Boolean) {
+        local.simhub.phone.mobile.DeviceAccess.configure(accounts)
         storedOrder.clear()
         storedOrder.addAll(accounts)
 

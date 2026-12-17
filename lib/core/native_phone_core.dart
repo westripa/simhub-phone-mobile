@@ -367,6 +367,16 @@ class NativePhoneCore implements PhoneCore {
   Future<void> previewVibrationPattern(VibrationPattern pattern) =>
       _invokeQuiet('previewVibrationPattern', {'pattern': pattern.wireName});
 
+  Future<void> reportDialFailure(
+    String key, String attempt, String? reason, int? status, int elapsed,
+  ) => _invokeQuiet('reportDialFailure', {
+    'account_key': key,
+    'attempt': attempt,
+    'reason': ?reason,
+    'status': ?status,
+    'elapsed': elapsed,
+  });
+
   Future<void> _invokeQuiet(
     String method, [
     Map<String, Object?>? arguments,

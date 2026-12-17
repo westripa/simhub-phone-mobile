@@ -417,6 +417,7 @@ class PhoneCallService : Service() {
             } else {
                 0L
             }
+            mainHandler.post { local.simhub.phone.mobile.DeviceAccess.refresh() }
             val switched = lastNetworkHandle != null && lastNetworkHandle != handle
             lastNetworkHandle = handle
             if (switched) {
@@ -579,6 +580,7 @@ class PhoneCallService : Service() {
     }
 
     override fun onDestroy() {
+        local.simhub.phone.mobile.DeviceAccess.configure(emptyList())
         mainHandler.removeCallbacks(keepAliveRunnable)
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenOnReceiver) }

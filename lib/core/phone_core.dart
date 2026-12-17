@@ -103,8 +103,14 @@ class SipAccountConfig {
     this.allowSelfSignedTls = false,
     this.nullAudio = false,
     this.multiplex = false,
+    this.syncOrigin,
+    this.syncToken,
+    this.syncKey,
   });
 
+  final String? syncOrigin;
+  final String? syncToken;
+  final String? syncKey;
   final String username;
   final String authUsername;
   final String phoneNumber;
@@ -154,6 +160,9 @@ class SipAccountConfig {
         'allow_self_signed_tls': allowSelfSignedTls,
         'null_audio': nullAudio,
         'multiplex': multiplex,
+        'sync_origin': ?syncOrigin,
+        'sync_token': ?syncToken,
+        'sync_key': ?syncKey,
       };
 }
 
@@ -174,6 +183,7 @@ class CoreAccountState {
     this.isDefault = false,
     this.hasCredential = false,
     this.multiplex = false,
+    this.access,
     this.registration = CoreRegistration.unregistered,
     this.reason,
   });
@@ -193,6 +203,7 @@ class CoreAccountState {
   final bool isDefault;
   final bool hasCredential;
   final bool multiplex;
+  final String? access;
   final CoreRegistration registration;
   final String? reason;
 
@@ -214,7 +225,13 @@ class CoreAccountState {
       : accountKey;
 
   PhoneLine toPhoneLine() {
-    final status = switch (registration) {
+    final status = !enabled
+        ? LineStatus.offline
+        : access == 'LINE_BUSY'
+        ? LineStatus.busy
+        : access != null && access != 'READY'
+            ? LineStatus.offline
+            : switch (registration) {
       CoreRegistration.registered => LineStatus.ready,
       CoreRegistration.registering => LineStatus.connecting,
       CoreRegistration.unregistered || CoreRegistration.failed => LineStatus.offline,
@@ -229,6 +246,7 @@ class CoreAccountState {
       domain: domain,
       enabled: enabled,
       reason: reason,
+      access: access,
     );
   }
 
@@ -248,6 +266,7 @@ class CoreAccountState {
     bool? isDefault,
     bool? hasCredential,
     bool? multiplex,
+    String? access,
     CoreRegistration? registration,
     String? reason,
     bool clearReason = false,
@@ -268,6 +287,7 @@ class CoreAccountState {
       isDefault: isDefault ?? this.isDefault,
       hasCredential: hasCredential ?? this.hasCredential,
       multiplex: multiplex ?? this.multiplex,
+      access: access ?? this.access,
       registration: registration ?? this.registration,
       reason: clearReason ? null : (reason ?? this.reason),
     );
@@ -298,6 +318,7 @@ class CoreAccountState {
       isDefault: map['is_default'] == true,
       hasCredential: map['has_credential'] == true,
       multiplex: map['multiplex'] == true,
+      access: map['access'] as String?,
       registration: reg,
       reason: rawReason.isEmpty ? null : rawReason,
     );

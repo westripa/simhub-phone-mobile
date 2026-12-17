@@ -1,6 +1,7 @@
 package local.simhub.phone
 
 import android.content.Context
+import local.simhub.phone.mobile.DeviceAccess
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -33,6 +34,9 @@ data class StoredSipAccount(
     val allowSelfSignedTls: Boolean,
     val nullAudio: Boolean,
     val multiplex: Boolean = false,
+    val syncKey: String = "",
+    val syncOrigin: String = "",
+    val syncToken: String = "",
 ) {
     val displayNumber: String
         get() = phoneNumber.ifBlank { username }
@@ -81,6 +85,7 @@ data class StoredSipAccount(
         "has_credential" to hasCredential,
         "multiplex" to multiplex,
         "registration" to registrationState,
+        "access" to DeviceAccess.access(this),
         "reason" to reason,
     )
 }
@@ -206,6 +211,9 @@ internal object PhoneAccountStore {
                     val merged = parsed.copy(
                         ha1 = if (keepExistingSecret) existing.ha1 else parsed.ha1,
                         password = if (keepExistingSecret) existing.password else parsed.password,
+                        syncKey = if (keepExistingSecret) existing.syncKey else parsed.syncKey,
+                        syncOrigin = if (keepExistingSecret) existing.syncOrigin else parsed.syncOrigin,
+                        syncToken = if (keepExistingSecret) existing.syncToken else parsed.syncToken,
                         phoneNumber = parsed.phoneNumber.ifBlank { existing.phoneNumber },
                         label = parsed.label.ifBlank { fallbackLabel },
                         group = resolvedGroup,
@@ -352,6 +360,9 @@ internal object PhoneAccountStore {
             allowSelfSignedTls = raw["allow_self_signed_tls"] == true,
             nullAudio = raw["null_audio"] == true,
             multiplex = multiplex,
+            syncKey = raw["sync_key"]?.toString().orEmpty(),
+            syncOrigin = raw["sync_origin"]?.toString().orEmpty(),
+            syncToken = raw["sync_token"]?.toString().orEmpty(),
         )
     }
 
@@ -374,10 +385,10 @@ internal object PhoneAccountStore {
             val registrar = obj.optString("registrar_uri", "").trim()
             if (username.isEmpty() || domain.isEmpty() || registrar.isEmpty()) continue
             val secretRef = obj.optString("secret_ref", "")
-            val (ha1, password) = if (secretRef.isNotEmpty() && secretsLookup.containsKey(secretRef)) {
+            val (ha1, password, sync) = if (secretRef.isNotEmpty() && secretsLookup.containsKey(secretRef)) {
                 secretsLookup.getValue(secretRef)
             } else {
-                decryptSecret(obj.optString("secret", ""))
+                decryptSecret(obj.optString("secret", "")).let { Triple(it.first, it.second, "") }
             }
             out.add(
                 StoredSipAccount(
@@ -400,6 +411,9 @@ internal object PhoneAccountStore {
                     allowSelfSignedTls = obj.optBoolean("allow_self_signed_tls", false),
                     nullAudio = obj.optBoolean("null_audio", false),
                     multiplex = obj.optBoolean("multiplex", false),
+                    syncKey = obj.optString("sync_key"),
+                    syncOrigin = sync.substringBefore('\u0000', ""),
+                    syncToken = sync.substringAfter('\u0000', ""),
                 ),
             )
         }
@@ -414,7 +428,8 @@ internal object PhoneAccountStore {
             val secretRef = if (acc.ha1.isEmpty() && acc.password.isEmpty()) {
                 ""
             } else {
-                val credKey = "${acc.ha1}\u0000${acc.password}"
+                val sync = "${acc.syncOrigin}\u0000${acc.syncToken}"
+                val credKey = "${acc.ha1}\u0000${acc.password}\u0000$sync"
                 refByCred.getOrPut(credKey) {
                     val ref = "s${refByCred.size}"
                     secretsObj.put(
@@ -422,6 +437,7 @@ internal object PhoneAccountStore {
                         JSONObject().apply {
                             put("ha1", acc.ha1)
                             put("password", acc.password)
+                            if (acc.syncToken.isNotEmpty()) put("sync", sync)
                         },
                     )
                     ref
@@ -445,6 +461,7 @@ internal object PhoneAccountStore {
                 put("allow_self_signed_tls", acc.allowSelfSignedTls)
                 put("null_audio", acc.nullAudio)
                 put("multiplex", acc.multiplex)
+                if (acc.syncKey.isNotEmpty()) put("sync_key", acc.syncKey)
                 if (secretRef.isNotEmpty()) {
                     put("secret_ref", secretRef)
                 }
@@ -459,18 +476,18 @@ internal object PhoneAccountStore {
             .apply()
     }
 
-    private fun loadSecretsMap(encoded: String): Map<String, Pair<String, String>> {
+    private fun loadSecretsMap(encoded: String): Map<String, Triple<String, String, String>> {
         if (encoded.isBlank()) return emptyMap()
         val plain = decryptText(encoded)
         if (plain.isEmpty()) return emptyMap()
         return runCatching {
             val obj = JSONObject(plain)
-            val map = HashMap<String, Pair<String, String>>(obj.length())
+            val map = HashMap<String, Triple<String, String, String>>(obj.length())
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val ref = keys.next()
                 val item = obj.optJSONObject(ref) ?: continue
-                map[ref] = item.optString("ha1", "") to item.optString("password", "")
+                map[ref] = Triple(item.optString("ha1"), item.optString("password"), item.optString("sync"))
             }
             map
         }.onFailure { err ->

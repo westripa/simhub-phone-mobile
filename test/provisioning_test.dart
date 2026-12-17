@@ -273,6 +273,28 @@ passwd=secret-pass
     expect(configs[0].toMap()['multiplex'], isTrue);
   });
 
+  test('only trusted device QR fetch binds sync credentials to its own origin', () async {
+    final body = jsonEncode({
+      'mode': 'device',
+      'sip_proxy': 'sip:sip.example.test;transport=tls',
+      'sync_token': 'fixture',
+      'accounts': [
+        {'sip_username': 'd_test', 'domain': 'sip.example.test', 'sync_key': 'tag'},
+      ],
+    });
+    final imported = await fetchProvisioningUrl(
+      'https://gateway.example.test:8443/api/v1/provisioning/example',
+      clientFactory: () => _FakeHttpClient(200, body),
+    );
+    final account = imported.toSipAccountConfigs().single;
+    expect(account.syncOrigin, 'https://gateway.example.test:8443');
+    expect(account.syncToken, 'fixture');
+    expect(account.syncKey, 'tag');
+    final pasted = parseProvisioningPayload(body).toSipAccountConfigs().single;
+    expect(pasted.syncToken, isNull);
+    expect(pasted.syncOrigin, isNull);
+  });
+
   test('fetchProvisioningUrl surfaces distinct single-use consumed and expired errors', () async {
     Future<void> expectError(String code, String expectedMessage) async {
       await expectLater(
@@ -357,6 +379,9 @@ class _FakeHttpClientResponse extends Stream<List<int>>
   @override
   final int statusCode;
   final String body;
+
+  @override
+  List<RedirectInfo> get redirects => const [];
 
   @override
   StreamSubscription<List<int>> listen(

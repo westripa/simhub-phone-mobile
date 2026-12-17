@@ -16,6 +16,7 @@ class PhoneLine {
     this.group = defaultAccountGroup,
     this.domain = '',
     this.enabled = true,
+    this.access,
     this.reason,
   });
 
@@ -26,6 +27,7 @@ class PhoneLine {
   final String group;
   final String domain;
   final bool enabled;
+  final String? access;
   final String? reason;
 
   bool get canDial => status == LineStatus.ready;

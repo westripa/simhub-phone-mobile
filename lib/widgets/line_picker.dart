@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/phone_models.dart';
 import '../screens/provisioning_sheet.dart';
 import '../state/phone_controller.dart';
+import '../utils/format.dart';
 
 Future<void> showLinePicker(
   BuildContext context,
@@ -116,7 +117,7 @@ Future<void> showLinePicker(
                                 ),
                                 title: Text(line.number),
                                 subtitle: Text(
-                                  '${line.label != line.number ? '${line.label} · ' : ''}${line.statusLabel}',
+                                  '${line.label != line.number ? '${line.label} · ' : ''}${lineAccessMessages[line.access] ?? line.statusLabel}',
                                   style: const TextStyle(
                                     fontFeatures: [FontFeature.tabularFigures()],
                                   ),

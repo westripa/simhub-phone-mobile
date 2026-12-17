@@ -162,6 +162,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     }
 
     override fun syncAccounts(accounts: List<StoredSipAccount>, registerNow: Boolean) {
+        local.simhub.phone.mobile.DeviceAccess.configure(accounts)
         storedOrder.clear()
         storedOrder.addAll(accounts)
         storedSnapshot = accounts.toList()

@@ -91,7 +91,13 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    override fun onPause() {
+        local.simhub.phone.mobile.DeviceAccess.foreground(false)
+        super.onPause()
+    }
+
     override fun onResume() {
+        local.simhub.phone.mobile.DeviceAccess.foreground(true)
         super.onResume()
         PhoneRuntime.activeActivity = WeakReference(this)
         syncLockScreenMode()

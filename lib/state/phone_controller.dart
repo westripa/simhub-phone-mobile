@@ -129,6 +129,7 @@ class PhoneController extends ChangeNotifier {
 
   CoreCall? _pendingDial;
   String? _outgoingAttemptId;
+  final _denied = <String, String>{};
   Timer? _dialTimer;
   bool get startingCall => _pendingDial != null;
 
@@ -619,6 +620,9 @@ class PhoneController extends ChangeNotifier {
   Future<void> upsertSipAccounts(List<SipAccountConfig> configs) async {
     if (configs.isEmpty) return;
     final refreshed = await _core.upsertAccounts(configs, registerNow: true);
+    for (final cfg in configs) {
+      _denied.remove(cfg.accountKey);
+    }
     _applyAccounts(refreshed);
     demoMode = false;
     _syncAggregateRegistration();
@@ -921,7 +925,10 @@ class PhoneController extends ChangeNotifier {
   void _applyAccounts(List<CoreAccountState> next) {
     accounts
       ..clear()
-      ..addAll(next);
+      ..addAll(next.map((a) {
+        if (a.access != null) _denied.remove(a.accountKey);
+        return a.copyWith(access: _denied[a.accountKey]);
+      }));
     if (!demoMode) {
       _syncAggregateRegistration();
     }
@@ -1008,6 +1015,25 @@ class PhoneController extends ChangeNotifier {
     final summary = describeCallEnd(finished: finished, info: endInfo);
     final failed = summary.outcome == CallOutcome.failed ||
         summary.outcome == CallOutcome.rejected;
+    if (failed && !finished.isIncoming && finished.answeredAt == null && !demoMode) {
+      final key = finished.accountKey;
+      final reason = sipReasonToken(endInfo?.sipReasons ?? const []) ?? endInfo?.failureCode;
+      if (const {'OUTBOUND_NUMBER_NOT_BOUND', 'OUTBOUND_NOT_ALLOWED',
+          'BINDING_EXPIRED', 'ACCOUNT_DISABLED'}.contains(reason)) {
+        final index = accounts.indexWhere((a) => a.accountKey == key);
+        if (index >= 0) {
+          _denied[key] = reason!;
+          accounts[index] = accounts[index].copyWith(access: reason);
+        }
+      }
+      final core = _core;
+      if (core is NativePhoneCore && attemptId != null) {
+        unawaited(core.reportDialFailure(
+          key, attemptId, reason, endInfo?.code,
+          DateTime.now().difference(finished.startedAt).inMilliseconds,
+        ));
+      }
+    }
     final diagnostic = failed && attemptId != null && !finished.isIncoming
         ? dialDiagnostic(attemptId, endInfo)
         : null;
