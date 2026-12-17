@@ -1,0 +1,18 @@
+--- a/modules/aaudio/recorder.c
++++ b/modules/aaudio/recorder.c
+@@ -153,5 +153,10 @@
+-	result = AAudioStream_requestStart(st->recorderStream);
+-	if (result != AAUDIO_OK)
+-		warning("aaudio: recorder: failed to start stream\n");
+-	else
+-		info("aaudio: recorder: stream started\n");
++	result = AAudioStream_requestStart(st->recorderStream);
++	if (result != AAUDIO_OK) {
++		warning("aaudio: recorder: failed to start stream\n");
++	}
++	else {
++		/* A reopened AAudio stream gets a new effects session. */
++		module_event("aaudio", "recorder sessionid", NULL, NULL, "%d",
++			     AAudioStream_getSessionId(st->recorderStream));
++		info("aaudio: recorder: stream started\n");
++	}

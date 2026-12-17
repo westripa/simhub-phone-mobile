@@ -230,6 +230,17 @@ build_abi() {
   if [ ! -f "$abi_dir/baresip-build/libbaresip.a" ]; then
     rm -rf "$bs_src" "$abi_dir/baresip-build"
     tar -xzf "$BARESIP_TAR" -C "$abi_dir"
+  fi
+
+  # Apply on an existing source tree as well as on first extraction. Never
+  # link a cached libbaresip.a built before the route-change fix.
+  if [ "$use_aaudio" -eq 1 ]; then
+    local session_patch="$ROOT_DIR/scripts/patches/baresip-aaudio-session.patch"
+    if ! patch -f --dry-run -R -d "$bs_src" -p1 < "$session_patch" >/dev/null 2>&1; then
+      patch --batch --forward -d "$bs_src" -p1 < "$session_patch"
+    fi
+  fi
+  if [ ! -f "$abi_dir/baresip-build/libbaresip.a" ]; then
     # 4. baresip (static, with required Android voice/security modules)
     cmake -S "$bs_src" -B "$abi_dir/baresip-build" \
       -DCMAKE_TOOLCHAIN_FILE="$NDK_CMAKE_TOOLCHAIN" \
@@ -256,7 +267,21 @@ build_abi() {
       -DMODULES="$baresip_modules" \
       -DCMAKE_INSTALL_PREFIX="$prefix" \
       -DCMAKE_INSTALL_LIBDIR=lib
-    cmake --build "$abi_dir/baresip-build" --target baresip -j"$JOBS"
+  fi
+  cmake --build "$abi_dir/baresip-build" --target baresip -j"$JOBS"
+
+  if [ "$use_aaudio" -eq 1 ]; then
+    # Verify the compiled driver, including cached builds. Each recorder start
+    # must publish its Android session so route changes can rebind AEC/NS.
+    local recorder="$abi_dir/baresip-build/modules/aaudio/CMakeFiles/aaudio.dir/recorder.c.o"
+    if ! "$TOOLCHAIN_BIN/llvm-objdump" -r "$recorder" | awk '
+      /AAudioStream_requestStart/ { starts++ }
+      /module_event/ { notifications++ }
+      END { exit !(starts > 0 && notifications == starts) }
+    '; then
+      echo "AAudio recorder session notification missing on start or restart" >&2
+      exit 1
+    fi
   fi
 
   cp "$abi_dir/baresip-build/libbaresip.a" "$prefix/lib/libbaresip.a"
