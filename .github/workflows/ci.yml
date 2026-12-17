@@ -79,6 +79,8 @@ jobs:
           pub-cache: true
       - run: flutter pub get
       - run: bash -n scripts/build-baresip-android.sh
+      - name: Run Rust audio DSP unit tests
+        run: cargo test --manifest-path native/simhub-audio-dsp/Cargo.toml
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -92,16 +94,17 @@ jobs:
         with:
           path: |
             android/app/src/main/jniLibs/arm64-v8a/libsimhub_baresip.so
-          key: baresip-4.14.0-re-4.14.0-openssl-3.0.16-opus-1.5.2-ndk-28.2.13676358-arm64-${{ hashFiles('scripts/build-baresip-android.sh', 'scripts/patches/re-ha1-digest.patch', 'android/app/src/main/cpp/simhub_baresip_jni.c') }}
-      - name: Install Android NDK 28 & CMake
+          key: baresip-4.14.0-re-4.14.0-openssl-3.0.16-opus-1.5.2-rustdsp-ndk-28.2.13676358-arm64-${{ hashFiles('scripts/build-baresip-android.sh', 'scripts/patches/re-ha1-digest.patch', 'android/app/src/main/cpp/simhub_baresip_jni.c', 'native/simhub-audio-dsp/Cargo.toml', 'native/simhub-audio-dsp/Cargo.lock', 'native/simhub-audio-dsp/src/**') }}
+      - name: Install Android NDK 28, CMake & Rust Android target
         if: steps.cache-baresip.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake
+          rustup target add aarch64-linux-android
           SDKMANAGER="$(find "${ANDROID_HOME}/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "ndk;28.2.13676358"
-      - name: Build baresip 4.14.0 + libre 4.14.0 + OpenSSL 3.0.16 + libopus 1.5.2 from source
+      - name: Build baresip 4.14.0 + libre 4.14.0 + OpenSSL 3.0.16 + libopus 1.5.2 + Rust DSP from source
         if: steps.cache-baresip.outputs.cache-hit != 'true'
         run: ANDROID_NDK_ROOT="${ANDROID_HOME}/ndk/28.2.13676358" ./scripts/build-baresip-android.sh --abis arm64-v8a
       - name: Build Debug APK with baresip (arm64-v8a)

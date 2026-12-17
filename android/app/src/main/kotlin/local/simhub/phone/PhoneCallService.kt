@@ -56,6 +56,7 @@ class PhoneCallService : Service() {
         private const val ACTION_READY = "local.simhub.phone.READY"
         private const val ACTION_INCOMING = "local.simhub.phone.INCOMING"
         private const val ACTION_ACTIVE = "local.simhub.phone.ACTIVE"
+        private const val ACTION_PREPARE_AUDIO = "local.simhub.phone.PREPARE_AUDIO"
         private const val ACTION_ANSWER = "local.simhub.phone.ANSWER"
         private const val ACTION_HANGUP = "local.simhub.phone.HANGUP"
         private const val EXTRA_CALL_ID = "call_id"
@@ -119,6 +120,13 @@ class PhoneCallService : Service() {
             )
         }
 
+        fun prepareCallAudio(context: Context) {
+            start(
+                context,
+                Intent(context, PhoneCallService::class.java).setAction(ACTION_PREPARE_AUDIO),
+            )
+        }
+
         fun ready(context: Context) {
             start(
                 context,
@@ -154,6 +162,11 @@ class PhoneCallService : Service() {
                         val riskLevel = call["risk_level"]?.toString().orEmpty()
                         val riskTag = call["risk_tag"]?.toString().orEmpty()
                         when (call["phase"]?.toString()) {
+                            "dialing", "ringing" -> {
+                                if (call["direction"]?.toString() == "outgoing") {
+                                    prepareCallAudio(context)
+                                }
+                            }
                             "incoming" -> {
                                 IncomingRingController.startRinging(context, callId)
                                 if (PhoneRuntime.telecomCallId != callId) {
@@ -539,10 +552,15 @@ class PhoneCallService : Service() {
                 showForeground(NOTIFICATION_ACTIVE, activeNotification(callId, peer, ownNumber))
                 return START_STICKY
             }
+            ACTION_PREPARE_AUDIO -> {
+                startCallAudio()
+                return START_STICKY
+            }
             ACTION_ANSWER -> {
                 val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_STICKY
                 IncomingRingController.stopRinging(applicationContext)
                 stopRingWakeLock()
+                startCallAudio()
                 PhoneRuntime.core?.answer(callId)
                 return START_STICKY
             }

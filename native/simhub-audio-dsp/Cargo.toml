@@ -1,0 +1,20 @@
+[package]
+name = "simhub-audio-dsp"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Pure-Rust 48 kHz VoIP TX audio DSP (80 Hz HPF + RNNoise neural denoiser + soft peak limiter) for baresip aufilt"
+
+[lib]
+name = "simhub_audio_dsp"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+nnnoiseless = { version = "0.5", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = false

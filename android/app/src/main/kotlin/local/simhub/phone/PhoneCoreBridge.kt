@@ -140,7 +140,9 @@ class PhoneCoreBridge(
                     result.success(null)
                 }
                 "answer" -> {
-                    IncomingRingController.stopRinging(requireContext())
+                    val ctx = requireContext()
+                    IncomingRingController.stopRinging(ctx)
+                    PhoneCallService.prepareCallAudio(ctx)
                     requireCore().answer(call.argument<String>("call_id").orEmpty())
                     result.success(null)
                 }

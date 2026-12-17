@@ -10,12 +10,92 @@
 #include <string.h>
 
 #include <re.h>
+#include <rem.h>
 #include <baresip.h>
 
 #define LOG_TAG "BaresipNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+#ifdef SIMHUB_HAS_RUST_DSP
+typedef struct SimhubDsp SimhubDsp;
+extern SimhubDsp *simhub_dsp_create(uint32_t sample_rate);
+extern void simhub_dsp_process_tx_i16(SimhubDsp *ctx, int16_t *samples, size_t len, bool enable_denoise);
+extern void simhub_dsp_destroy(SimhubDsp *ctx);
+
+static atomic_bool g_denoise_enabled = true;
+
+struct simhub_dsp_enc {
+    struct aufilt_enc_st af; /* base class */
+    SimhubDsp *dsp;
+    uint32_t srate;
+    uint8_t ch;
+};
+
+static void simhub_dsp_enc_destructor(void *arg) {
+    struct simhub_dsp_enc *st = (struct simhub_dsp_enc *)arg;
+    list_unlink(&st->af.le);
+    if (st->dsp) {
+        simhub_dsp_destroy(st->dsp);
+        st->dsp = NULL;
+    }
+}
+
+static int simhub_dsp_enc_update(
+    struct aufilt_enc_st **stp,
+    void **ctx,
+    const struct aufilt *af,
+    struct aufilt_prm *prm,
+    const struct audio *au
+) {
+    (void)ctx;
+    (void)af;
+    (void)au;
+    if (!stp || !prm) return EINVAL;
+    if (prm->fmt != AUFMT_S16LE || prm->ch != 1) {
+        return 0;
+    }
+    struct simhub_dsp_enc *st = mem_zalloc(sizeof(*st), simhub_dsp_enc_destructor);
+    if (!st) return ENOMEM;
+    st->srate = prm->srate;
+    st->ch = prm->ch;
+    st->dsp = simhub_dsp_create(prm->srate);
+    if (!st->dsp) {
+        mem_deref(st);
+        return ENOMEM;
+    }
+    *stp = (struct aufilt_enc_st *)st;
+    LOGI("simhub_dsp TX aufilt active: srate=%u ch=%u denoise=%d",
+         prm->srate, prm->ch, atomic_load(&g_denoise_enabled) ? 1 : 0);
+    return 0;
+}
+
+static int simhub_dsp_enc_process(struct aufilt_enc_st *st, struct auframe *af) {
+    struct simhub_dsp_enc *enc = (struct simhub_dsp_enc *)st;
+    if (!enc || !enc->dsp || !af || !af->sampv || af->sampc == 0) {
+        return 0;
+    }
+    if (af->fmt == AUFMT_S16LE && af->ch == 1) {
+        simhub_dsp_process_tx_i16(
+            enc->dsp,
+            (int16_t *)af->sampv,
+            af->sampc,
+            atomic_load(&g_denoise_enabled)
+        );
+    }
+    return 0;
+}
+
+static struct aufilt g_simhub_dsp_filt = {
+    .name = "simhub_dsp",
+    .encupdh = simhub_dsp_enc_update,
+    .ench = simhub_dsp_enc_process,
+};
+static bool g_simhub_dsp_registered = false;
+#else
+static atomic_bool g_denoise_enabled = true;
+#endif
 
 static JavaVM *g_jvm = NULL;
 static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -28,6 +108,7 @@ static jmethodID g_mid_on_ua_event = NULL;
 static jmethodID g_mid_on_incoming_invite = NULL;
 static jmethodID g_mid_on_call_reasons = NULL;
 static jmethodID g_mid_on_call_event = NULL;
+static jmethodID g_mid_on_audio_recorder_session_id = NULL;
 static jmethodID g_mid_on_options_result = NULL;
 
 static void android_log_handler(uint32_t level, const char *msg) {
@@ -420,6 +501,25 @@ static void on_bevent(enum bevent_ev ev, struct bevent *event, void *arg) {
             (*env)->DeleteLocalRef(env, j_txt);
             break;
         }
+        case BEVENT_MODULE: {
+            /* aaudio emits "aaudio,recorder sessionid,<id>" when capture stream starts */
+            if (text && strncmp(text, "aaudio,recorder sessionid,", 26) == 0 &&
+                g_mid_on_audio_recorder_session_id) {
+                int sid = atoi(text + 26);
+                if (sid > 0) {
+                    (*env)->CallVoidMethod(
+                        env,
+                        g_callback,
+                        g_mid_on_audio_recorder_session_id,
+                        (jint)sid
+                    );
+                    if ((*env)->ExceptionCheck(env)) {
+                        (*env)->ExceptionClear(env);
+                    }
+                }
+            }
+            break;
+        }
         default:
             break;
     }
@@ -489,12 +589,15 @@ Java_local_simhub_phone_sip_BaresipNative_nativeStart(
         env, cb_cls, "onCallReasonHeaders", "(Ljava/lang/String;Ljava/lang/String;)V");
     g_mid_on_call_event = (*env)->GetMethodID(
         env, cb_cls, "onCallEvent", "(Ljava/lang/String;JJLjava/lang/String;Ljava/lang/String;ILjava/lang/String;)V");
+    g_mid_on_audio_recorder_session_id = (*env)->GetMethodID(
+        env, cb_cls, "onAudioRecorderSessionId", "(I)V");
     g_mid_on_options_result = (*env)->GetMethodID(
         env, cb_cls, "onOptionsResult", "(JII)V");
     (*env)->DeleteLocalRef(env, cb_cls);
 
     if (!g_mid_on_ua_event || !g_mid_on_incoming_invite ||
-        !g_mid_on_call_reasons || !g_mid_on_call_event || !g_mid_on_options_result) {
+        !g_mid_on_call_reasons || !g_mid_on_call_event ||
+        !g_mid_on_audio_recorder_session_id || !g_mid_on_options_result) {
         LOGE("failed to resolve BaresipEventSink callback methods");
         pthread_mutex_unlock(&g_state_mu);
         return -2;
@@ -534,6 +637,13 @@ Java_local_simhub_phone_sip_BaresipNative_nativeStart(
         LOGE("baresip_init failed: %d", err);
         goto fail;
     }
+
+#ifdef SIMHUB_HAS_RUST_DSP
+    if (!g_simhub_dsp_registered) {
+        aufilt_register(baresip_aufiltl(), &g_simhub_dsp_filt);
+        g_simhub_dsp_registered = true;
+    }
+#endif
 
     err = ua_init("SimHubPhone/baresip", true, true, true);
     if (err != 0) {
@@ -576,6 +686,12 @@ fail_ua:
     ua_close();
     mod_close();
 fail_baresip:
+#ifdef SIMHUB_HAS_RUST_DSP
+    if (g_simhub_dsp_registered) {
+        aufilt_unregister(&g_simhub_dsp_filt);
+        g_simhub_dsp_registered = false;
+    }
+#endif
     baresip_close();
 fail:
     log_unregister_handler(&g_android_log);
@@ -615,6 +731,12 @@ Java_local_simhub_phone_sip_BaresipNative_nativeStop(JNIEnv *env, jobject thiz) 
     bevent_unregister(on_bevent);
     ua_close();
     mod_close();
+#ifdef SIMHUB_HAS_RUST_DSP
+    if (g_simhub_dsp_registered) {
+        aufilt_unregister(&g_simhub_dsp_filt);
+        g_simhub_dsp_registered = false;
+    }
+#endif
     baresip_close();
     log_unregister_handler(&g_android_log);
     libre_close();
@@ -961,4 +1083,16 @@ Java_local_simhub_phone_sip_BaresipNative_nativeSendDtmf(
     }
     re_thread_leave();
     return err;
+}
+
+JNIEXPORT void JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeSetNoiseSuppression(
+    JNIEnv *env,
+    jobject thiz,
+    jboolean enabled
+) {
+    (void)env;
+    (void)thiz;
+    atomic_store(&g_denoise_enabled, enabled == JNI_TRUE);
+    LOGI("simhub_dsp noise suppression=%d", enabled == JNI_TRUE ? 1 : 0);
 }

@@ -34,6 +34,12 @@ internal interface BaresipEventSink {
         text: String,
     )
 
+    /**
+     * Notified when Android AAudio opens/reopens its capture stream so Kotlin can
+     * explicitly attach hardware AcousticEchoCanceler / NoiseSuppressor / AGC.
+     */
+    fun onAudioRecorderSessionId(sessionId: Int)
+
     fun onOptionsResult(uaPtr: Long, err: Int, scode: Int)
 }
 
@@ -72,4 +78,5 @@ internal object BaresipNative {
     external fun nativeSetMute(callPtr: Long, muted: Boolean): Int
     external fun nativeSetHold(callPtr: Long, hold: Boolean): Int
     external fun nativeSendDtmf(callPtr: Long, digit: Char): Int
+    external fun nativeSetNoiseSuppression(enabled: Boolean)
 }

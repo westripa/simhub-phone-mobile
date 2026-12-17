@@ -49,7 +49,10 @@ SRC_CACHE="$WORK_DIR/downloads"
 JNILIBS_DIR="$ROOT_DIR/android/app/src/main/jniLibs"
 JNI_SRC="$ROOT_DIR/android/app/src/main/cpp/simhub_baresip_jni.c"
 HA1_PATCH="$ROOT_DIR/scripts/patches/re-ha1-digest.patch"
+RUST_DSP_DIR="$ROOT_DIR/native/simhub-audio-dsp"
+WITH_RUST_DSP="${WITH_RUST_DSP:-1}"
 JOBS="$(nproc 2>/dev/null || echo 4)"
+export PATH="$HOME/.cargo/bin:$PATH"
 
 if [ -z "${ANDROID_NDK_ROOT:-}" ]; then
   if [ -n "${ANDROID_NDK_HOME:-}" ]; then
@@ -102,22 +105,28 @@ fetch "https://github.com/baresip/baresip/archive/refs/tags/v${BARESIP_VERSION}.
 
 build_abi() {
   local abi="$1"
-  local ssl_target="" clang_target="" ndk_triple=""
+  local ssl_target="" clang_target="" ndk_triple="" rust_target="" rust_env_triple=""
   case "$abi" in
     arm64-v8a)
       ssl_target="android-arm64"
       ndk_triple="aarch64-linux-android"
       clang_target="aarch64-linux-android${ANDROID_API}-clang"
+      rust_target="aarch64-linux-android"
+      rust_env_triple="AARCH64_LINUX_ANDROID"
       ;;
     x86_64)
       ssl_target="android-x86_64"
       ndk_triple="x86_64-linux-android"
       clang_target="x86_64-linux-android${ANDROID_API}-clang"
+      rust_target="x86_64-linux-android"
+      rust_env_triple="X86_64_LINUX_ANDROID"
       ;;
     armeabi-v7a)
       ssl_target="android-arm"
       ndk_triple="arm-linux-androideabi"
       clang_target="armv7a-linux-androideabi${ANDROID_API}-clang"
+      rust_target="armv7-linux-androideabi"
+      rust_env_triple="ARMV7_LINUX_ANDROIDEABI"
       ;;
     *)
       echo "Unsupported ABI: $abi" >&2
@@ -253,22 +262,50 @@ build_abi() {
   cp "$abi_dir/baresip-build/libbaresip.a" "$prefix/lib/libbaresip.a"
   cp "$bs_src/include/baresip.h" "$prefix/include/baresip.h"
 
+  # 4b. Optional pure-Rust TX audio DSP staticlib (80 Hz HPF + RNNoise neural denoiser)
+  local rust_dsp_cflags=()
+  local rust_dsp_libs=()
+  if [ "$WITH_RUST_DSP" = "1" ] && [ -f "$RUST_DSP_DIR/Cargo.toml" ]; then
+    command -v cargo >/dev/null 2>&1 || { echo "cargo is required when WITH_RUST_DSP=1 (set WITH_RUST_DSP=0 to skip)" >&2; exit 1; }
+    echo "=== Building Rust audio DSP (nnnoiseless RNNoise + HPF) for ${rust_target} ==="
+    local cargo_target_dir="$WORK_DIR/cargo-target"
+    (
+      cd "$RUST_DSP_DIR"
+      env \
+        "CARGO_TARGET_${rust_env_triple}_LINKER=$TOOLCHAIN_BIN/$clang_target" \
+        "CARGO_TARGET_${rust_env_triple}_AR=$TOOLCHAIN_BIN/llvm-ar" \
+        CARGO_TARGET_DIR="$cargo_target_dir" \
+        cargo build --release --target "$rust_target"
+    )
+    local rust_lib="$cargo_target_dir/$rust_target/release/libsimhub_audio_dsp.a"
+    if [ ! -f "$rust_lib" ]; then
+      echo "Expected Rust DSP static library not found at $rust_lib" >&2
+      exit 1
+    fi
+    cp "$rust_lib" "$prefix/lib/libsimhub_audio_dsp.a"
+    rust_dsp_cflags=(-DSIMHUB_HAS_RUST_DSP)
+    rust_dsp_libs=("$prefix/lib/libsimhub_audio_dsp.a")
+  fi
+
   # 5. Compile JNI bridge + link single self-contained libsimhub_baresip.so
   mkdir -p "$JNILIBS_DIR/$abi"
   local out_so="$JNILIBS_DIR/$abi/libsimhub_baresip.so"
   "$TOOLCHAIN_BIN/$clang_target" \
     -shared -fPIC -O2 -Wall -Wextra \
     -DSTATIC \
+    "${rust_dsp_cflags[@]}" \
     -I"$prefix/include" \
     -I"$prefix/include/re" \
     "$JNI_SRC" \
     -Wl,--whole-archive "$prefix/lib/libbaresip.a" -Wl,--no-whole-archive \
+    "${rust_dsp_libs[@]}" \
     "$prefix/lib/libre.a" \
     "$prefix/lib/libopus.a" \
     "$prefix/lib/libssl.a" \
     "$prefix/lib/libcrypto.a" \
     "${aaudio_link_args[@]}" \
-    -lOpenSLES -llog -lm -ldl \
+    -lOpenSLES -lz -llog -lm -ldl \
+    -Wl,--no-undefined \
     -Wl,-z,max-page-size=16384 \
     -Wl,--gc-sections \
     -o "$out_so"
@@ -280,6 +317,10 @@ build_abi() {
   fi
   if [ "$use_aaudio" -eq 1 ] && ! grep -aFq "aaudio" "$out_so"; then
     echo "Built libsimhub_baresip.so for $abi is missing aaudio module!" >&2
+    exit 1
+  fi
+  if [ "${#rust_dsp_libs[@]}" -gt 0 ] && ! grep -aFq "simhub_dsp" "$out_so"; then
+    echo "Built libsimhub_baresip.so for $abi is missing simhub_dsp Rust aufilt!" >&2
     exit 1
   fi
   ls -lh "$out_so"

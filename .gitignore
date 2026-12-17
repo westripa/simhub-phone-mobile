@@ -59,3 +59,4 @@ app.*.map.json
 /android/app/src/main/jniLibs/**/*.so
 /build-pjsip/
 /build-baresip/
+/native/simhub-audio-dsp/target/

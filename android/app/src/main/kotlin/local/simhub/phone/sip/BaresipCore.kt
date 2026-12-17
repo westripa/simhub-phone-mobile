@@ -1,6 +1,9 @@
 package local.simhub.phone.sip
 
 import android.content.Context
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.net.ConnectivityManager
 import android.os.Build
 import android.os.Handler
@@ -119,6 +122,11 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     private var muted = false
     private var currentAudioRoute = "earpiece"
     private var pendingUserAudioRoute: String? = null
+    private val audioFxLock = Any()
+    private var hwAec: AcousticEchoCanceler? = null
+    private var hwNs: NoiseSuppressor? = null
+    private var hwAgc: AutomaticGainControl? = null
+    private var hwFxSessionId: Int = 0
 
     private var retryAttempt = 0
     private var retryScheduled = false
@@ -615,6 +623,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         if (call != null && call.callPtr != 0L) {
             runCatching { BaresipNative.nativeHangup(call.uaPtr, call.callPtr, 0, "") }
         }
+        releaseHardwareAudioEffects()
         shutdownEngineOnly()
         storedOrder.clear()
         storedSnapshot = emptyList()
@@ -808,6 +817,15 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         }
     }
 
+    override fun onAudioRecorderSessionId(sessionId: Int) {
+        if (sessionId <= 0) return
+        main.post {
+            if (!shuttingDown && synchronized(callLock) { activeCall != null }) {
+                attachHardwareAudioEffects(sessionId)
+            }
+        }
+    }
+
     override fun onOptionsResult(uaPtr: Long, err: Int, scode: Int) {
         val sipKey = sipKeyByUaPtr[uaPtr] ?: return
         main.post {
@@ -995,6 +1013,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         if (call.sipCallId.isNotBlank()) {
             observedReasonsByCallId.remove(call.sipCallId)
         }
+        releaseHardwareAudioEffects()
         resetCallAudioState()
         val payload = mutableMapOf<String, Any?>(
             "type" to "call",
@@ -1110,7 +1129,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             append(";outbound=\"$outbound\"")
             append(";regint=$regInt")
             append(";answermode=manual")
-            append(";audio_codecs=opus/48000/2,PCMU/8000/1,PCMA/8000/1")
+            append(";audio_codecs=opus/48000/1,PCMU/8000/1,PCMA/8000/1")
             append(mediaEnc)
         }
     }
@@ -1135,12 +1154,25 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             sb.appendLine("audio_player $audioDriver,default")
             sb.appendLine("audio_source $audioDriver,default")
         }
-        sb.appendLine("audio_srate 16000")
-        sb.appendLine("audio_channels 1")
-        sb.appendLine("opus_bitrate 24000")
+        // baresip's Android AAudio driver is strictly mono (1ch) and Android's native
+        // hardware mixer runs at 48 kHz; align AAudio + Opus at 48 kHz mono VoIP for
+        // zero-resample low-latency wideband audio, with adaptive jitter buffer & FEC.
+        sb.appendLine("ausrc_srate 48000")
+        sb.appendLine("auplay_srate 48000")
+        sb.appendLine("ausrc_channels 1")
+        sb.appendLine("auplay_channels 1")
+        sb.appendLine("opus_samplerate 48000")
+        sb.appendLine("opus_stereo no")
+        sb.appendLine("opus_sprop_stereo no")
+        sb.appendLine("opus_bitrate 40000")
+        sb.appendLine("opus_complexity 10")
         sb.appendLine("opus_inbandfec yes")
         sb.appendLine("opus_dtx no")
-        sb.appendLine("module account")
+        sb.appendLine("opus_application voip")
+        sb.appendLine("opus_packet_loss 10")
+        sb.appendLine("audio_jitter_buffer_type adaptive")
+        sb.appendLine("audio_jitter_buffer_ms 40-200")
+        sb.appendLine("audio_jitter_buffer_size 50")
         sb.appendLine("module auconv")
         sb.appendLine("module auresamp")
         sb.appendLine("module g711")
@@ -1149,7 +1181,6 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         if (!nullAudio) {
             sb.appendLine("module $audioDriver")
         }
-        sb.appendLine("module uuid")
         return sb.toString()
     }
 
@@ -1322,6 +1353,57 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         currentAudioRoute = PhoneRuntime.telecomConnection?.currentSystemRoute()
             ?: PhoneRuntime.context?.let { AudioRouteHelper.currentRoute(it) }
             ?: "earpiece"
+    }
+
+    private fun attachHardwareAudioEffects(sessionId: Int) {
+        synchronized(audioFxLock) {
+            if (hwFxSessionId == sessionId && (hwAec != null || hwNs != null || hwAgc != null)) {
+                return
+            }
+            releaseHardwareAudioEffectsLocked()
+            hwFxSessionId = sessionId
+            if (AcousticEchoCanceler.isAvailable()) {
+                hwAec = runCatching {
+                    AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+                }.onFailure { err ->
+                    Log.w(TAG, "hardware AEC attach failed sessionId=$sessionId: ${err.message}")
+                }.getOrNull()
+            }
+            if (NoiseSuppressor.isAvailable()) {
+                hwNs = runCatching {
+                    NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+                }.onFailure { err ->
+                    Log.w(TAG, "hardware NS attach failed sessionId=$sessionId: ${err.message}")
+                }.getOrNull()
+            }
+            if (AutomaticGainControl.isAvailable()) {
+                hwAgc = runCatching {
+                    AutomaticGainControl.create(sessionId)?.apply { enabled = true }
+                }.onFailure { err ->
+                    Log.w(TAG, "hardware AGC attach failed sessionId=$sessionId: ${err.message}")
+                }.getOrNull()
+            }
+            Log.i(
+                TAG,
+                "hardware audio effects sessionId=$sessionId aec=${hwAec?.enabled == true} ns=${hwNs?.enabled == true} agc=${hwAgc?.enabled == true}",
+            )
+        }
+    }
+
+    private fun releaseHardwareAudioEffects() {
+        synchronized(audioFxLock) {
+            releaseHardwareAudioEffectsLocked()
+        }
+    }
+
+    private fun releaseHardwareAudioEffectsLocked() {
+        runCatching { hwAec?.release() }
+        runCatching { hwNs?.release() }
+        runCatching { hwAgc?.release() }
+        hwAec = null
+        hwNs = null
+        hwAgc = null
+        hwFxSessionId = 0
     }
 
     private fun quoteAorParam(raw: String): String {

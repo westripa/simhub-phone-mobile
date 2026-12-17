@@ -41,6 +41,17 @@ val sipEngine =
         ?.takeIf { it == "baresip" || it == "pjsip" }
         ?: "pjsip"
 
+val appIdSuffix =
+    (project.findProperty("appIdSuffix") as String? ?: System.getenv("SIMHUB_APP_ID_SUFFIX"))
+        ?.trim()
+        .orEmpty()
+
+val appLabel =
+    (project.findProperty("appLabel") as String? ?: System.getenv("SIMHUB_APP_LABEL"))
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: "SimHub Phone"
+
 android {
     namespace = "local.simhub.phone"
     compileSdk = flutter.compileSdkVersion
@@ -58,7 +69,8 @@ android {
 
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "local.simhub.phone"
+        applicationId = "local.simhub.phone$appIdSuffix"
+        manifestPlaceholders["appLabel"] = appLabel
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = if (sipEngine == "baresip") maxOf(flutter.minSdkVersion, 28) else flutter.minSdkVersion
