@@ -429,6 +429,7 @@ class FakePhoneCore implements PhoneCore {
     _call = null;
     if (!_disposed) {
       _callEnded.add(const CallEndInfo(localHangup: true));
+      _audioRoute.add(AudioRoute.earpiece);
     }
     _calls.add(null);
   }
@@ -449,6 +450,7 @@ class FakePhoneCore implements PhoneCore {
           localHangup: false,
         ),
       );
+      _audioRoute.add(AudioRoute.earpiece);
     }
     _calls.add(null);
   }

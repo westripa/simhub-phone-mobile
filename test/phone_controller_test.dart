@@ -808,6 +808,39 @@ void main() {
     expect(controller.history.length, greaterThanOrEqualTo(1));
     expect(controller.history.any((r) => r.id == 'hist-1'), isTrue);
   });
+
+  test('speaker route resets to earpiece when a call ends and does not leak into the next call', () async {
+    final core = FakePhoneCore(
+      initialAccounts: [_sampleAccount(username: '+15550008001')],
+    );
+    final controller = PhoneController(core: core, history: []);
+    await controller.start();
+
+    // Call 1: enable speakerphone, then end the call.
+    controller.setNumber('10086');
+    await controller.dial();
+    core.simulateConnected();
+    await controller.toggleSpeaker();
+    expect(controller.audioRoute, AudioRoute.speaker);
+    expect(controller.call?.speakerOn, isTrue);
+
+    await controller.hangup();
+    expect(controller.call, isNull);
+    expect(controller.audioRoute, AudioRoute.earpiece);
+
+    // Call 2 (outgoing): must start on earpiece, never stale speaker UI.
+    controller.setNumber('10010');
+    await controller.dial();
+    expect(controller.audioRoute, AudioRoute.earpiece);
+    expect(controller.call?.speakerOn, isFalse);
+    await controller.hangup();
+
+    // Call 3 (incoming): must also start on earpiece, never stale speaker UI.
+    core.simulateIncoming(peer: '10086');
+    expect(controller.audioRoute, AudioRoute.earpiece);
+    expect(controller.call?.speakerOn, isFalse);
+    await controller.hangup();
+  });
 }
 
 class _ReadinessFakePhoneCore extends FakePhoneCore {

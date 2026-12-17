@@ -971,14 +971,16 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : local.simh
         muted = false
         currentAudioRoute = "earpiece"
         pendingUserAudioRoute = null
+        emit(mapOf("type" to "audioRoute", "route" to "earpiece"))
     }
 
     private fun syncInitialCallAudioState() {
         muted = false
         pendingUserAudioRoute = null
-        currentAudioRoute = PhoneRuntime.telecomConnection?.currentSystemRoute()
-            ?: PhoneRuntime.context?.let { local.simhub.phone.audio.AudioRouteHelper.currentRoute(it) }
-            ?: "earpiece"
+        currentAudioRoute = PhoneRuntime.context?.let {
+            local.simhub.phone.audio.AudioRouteHelper.preferredInitialRoute(it)
+        } ?: "earpiece"
+        emit(mapOf("type" to "audioRoute", "route" to currentAudioRoute))
     }
 
     override fun sendDtmf(digit: String) {

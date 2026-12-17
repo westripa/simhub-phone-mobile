@@ -601,6 +601,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         muted = false
         currentAudioRoute = "earpiece"
         pendingUserAudioRoute = null
+        emit(mapOf("type" to "audioRoute", "route" to "earpiece"))
     }
 
     override fun sendDtmf(digit: String) {
@@ -1350,9 +1351,11 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     private fun syncInitialCallAudioState() {
         muted = false
         pendingUserAudioRoute = null
-        currentAudioRoute = PhoneRuntime.telecomConnection?.currentSystemRoute()
-            ?: PhoneRuntime.context?.let { AudioRouteHelper.currentRoute(it) }
+        // Always start a new call on Bluetooth/wired headset if connected, else earpiece;
+        // never inherit speakerphone state from a previous call or incoming ringtone.
+        currentAudioRoute = PhoneRuntime.context?.let { AudioRouteHelper.preferredInitialRoute(it) }
             ?: "earpiece"
+        emit(mapOf("type" to "audioRoute", "route" to currentAudioRoute))
     }
 
     private fun attachHardwareAudioEffects(sessionId: Int) {

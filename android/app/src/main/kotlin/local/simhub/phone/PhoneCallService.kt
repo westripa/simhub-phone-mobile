@@ -657,14 +657,12 @@ class PhoneCallService : Service() {
         audioManager = audio
         audio.mode = AudioManager.MODE_IN_COMMUNICATION
         val core = PhoneRuntime.core
+        // Honor an explicit in-call user route toggle during dialing/ringing; otherwise
+        // always start on Bluetooth/wired headset if connected, or earpiece (never sticky speaker).
         val desiredRoute = core?.pendingUserAudioRoute()
-            ?: core?.currentAudioRoute()?.takeIf { it != AudioRouteHelper.ROUTE_EARPIECE }
-            ?: PhoneRuntime.telecomConnection?.currentSystemRoute()?.takeIf { it != AudioRouteHelper.ROUTE_EARPIECE }
             ?: AudioRouteHelper.preferredInitialRoute(applicationContext)
-        if (desiredRoute != AudioRouteHelper.ROUTE_EARPIECE) {
-            AudioRouteHelper.applyRoute(applicationContext, desiredRoute)
-            PhoneRuntime.telecomConnection?.setCallAudioRoute(desiredRoute)
-        }
+        AudioRouteHelper.applyRoute(applicationContext, desiredRoute)
+        PhoneRuntime.telecomConnection?.setCallAudioRoute(desiredRoute)
         core?.emitAudioRoutes(AudioRouteHelper.listAvailableRoutes(applicationContext))
         core?.syncHardwareAudioRoute(AudioRouteHelper.currentRoute(applicationContext))
         registerAudioCallbacks(audio)

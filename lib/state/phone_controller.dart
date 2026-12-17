@@ -927,10 +927,14 @@ class PhoneController extends ChangeNotifier {
       unawaited(_core.triggerHaptic('call_connected').catchError((_) {}));
     }
     if (previous == null && next != null) {
+      if (!next.speakerOn && audioRoute == AudioRoute.speaker) {
+        audioRoute = AudioRoute.earpiece;
+      }
       unawaited(refreshAudioRoutes());
       unawaited(refreshBackgroundReadiness());
     }
     if (previous != null && next == null) {
+      audioRoute = AudioRoute.earpiece;
       unawaited(_core.triggerHaptic('call_ended').catchError((_) {}));
       _record(previous);
     }
