@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [v0.2.9] - 2026-12-18
+
 ### 默认引擎升级（baresip + 高清音频 + AI 降噪）
 - **默认 SIP 引擎切换为 `baresip 4.14.0 + libre 4.14.0`（BSD-3-Clause）**：正式发布包不再包含 GPL PJSIP 二进制（保留 `-PsipEngine=pjsip` 源码级可选回退），支持 HA1 Digest 鉴权、SIP/TLS + 强制 SDES-SRTP、设备多号复用、反诈风险与 AI 转接元数据透传
 - **宽带高清音质与双层降噪**：启用 Android AAudio 低延迟通道 + 48 kHz 单声道 40 kbps Opus VoIP 编码与带内 FEC + 自适应抖动缓冲；显式挂载硬件 AEC/NS/AGC，并新增纯 Rust `nnnoiseless`（RNNoise）神经降噪、80 Hz 高通滤波与软峰值限幅（可在「铃声与触感」设置页随时开关）
