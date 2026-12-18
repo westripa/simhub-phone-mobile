@@ -401,6 +401,50 @@ void main() {
   );
 
   testWidgets(
+    'ActiveCallPage keeps speaker and hangup positions fixed across connect',
+    (tester) async {
+      _setPhoneViewport(tester);
+      final core = FakePhoneCore();
+      final controller = PhoneController(core: core);
+      addTearDown(controller.dispose);
+      await controller.start();
+      await controller.setDemoMode(true);
+      controller.setNumber('10086');
+      await controller.dial();
+
+      await tester.pumpWidget(
+        MaterialApp(home: ActiveCallPage(controller: controller)),
+      );
+      await tester.pump();
+
+      final muteBefore = tester.getCenter(find.byTooltip('静音'));
+      final speakerBefore = tester.getCenter(find.byTooltip('免提'));
+      final hangupBefore = tester.getCenter(find.byTooltip('挂断'));
+      final keypadBtn = find.ancestor(
+        of: find.byTooltip('按键'),
+        matching: find.byType(IconButton),
+      );
+      final holdBtn = find.ancestor(
+        of: find.byTooltip('保持'),
+        matching: find.byType(IconButton),
+      );
+      // Keypad and hold keep their fixed slots before connect, disabled until active.
+      expect(tester.widget<IconButton>(keypadBtn).onPressed, isNull);
+      expect(tester.widget<IconButton>(holdBtn).onPressed, isNull);
+      expect(hangupBefore.dy, greaterThan(speakerBefore.dy + 60));
+
+      core.simulateConnected();
+      await tester.pump();
+
+      expect(tester.getCenter(find.byTooltip('静音')), muteBefore);
+      expect(tester.getCenter(find.byTooltip('免提')), speakerBefore);
+      expect(tester.getCenter(find.byTooltip('挂断')), hangupBefore);
+      expect(tester.widget<IconButton>(keypadBtn).onPressed, isNotNull);
+      expect(tester.widget<IconButton>(holdBtn).onPressed, isNotNull);
+    },
+  );
+
+  testWidgets(
     'Dialer and ActiveCallPage show microphone status, warning, and 1-tap fix action',
     (tester) async {
       _setPhoneViewport(tester);
