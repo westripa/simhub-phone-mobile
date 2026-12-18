@@ -5,6 +5,8 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -1304,40 +1306,98 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
      * Synchronizes both active-network local interface IPs and DNS servers from Android
      * [ConnectivityManager] into baresip's `network` instance so `uag_reset_transp` binds
      * sockets on the current Wi-Fi/cellular interface instead of stale previous-network IPs.
+     *
+     * When a split-tunnel VPN (e.g. Clash/WireGuard `tun0`) is the active default network,
+     * LAN and bypass routes still egress via the underlying physical `NOT_VPN` internet
+     * network (`wlan0`/`rmnet`), so both the physical network and VPN addresses must be
+     * registered for `libre`'s route-matched `sip_transp_laddr` lookup to succeed.
      */
     private fun refreshAndroidNetworkConfig(): Int {
         if (!engineStarted) return 0
         val ctx = PhoneRuntime.context ?: return 0
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return 0
-        val network = cm.activeNetwork ?: return 0
-        val props = runCatching { cm.getLinkProperties(network) }.getOrNull() ?: return 0
+        val activeNet = cm.activeNetwork ?: return 0
+        val activeCaps = runCatching { cm.getNetworkCapabilities(activeNet) }.getOrNull()
+        val isVpnActive = activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
 
-        val dnsServers = props.dnsServers
-            .mapNotNull { it.hostAddress?.substringBefore('%')?.takeIf { s -> s.isNotBlank() } }
+        // Collect target networks: underlying physical internet network(s) first when VPN is active,
+        // plus the active network itself.
+        val targetNetworks = ArrayList<Network>()
+        if (isVpnActive) {
+            @Suppress("DEPRECATION")
+            val allNets = runCatching { cm.allNetworks }.getOrNull().orEmpty()
+            val physicalNets = allNets.filter { net ->
+                val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: return@filter false
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            }.sortedBy { net ->
+                val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull()
+                when {
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> 0
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> 1
+                    else -> 2
+                }
+            }
+            targetNetworks.addAll(physicalNets)
+        }
+        if (targetNetworks.none { it == activeNet }) {
+            targetNetworks.add(activeNet)
+        }
+
+        val dnsServers = LinkedHashSet<String>()
+        val selectedIfnames = ArrayList<String>()
+        val selectedIps = ArrayList<String>()
+        val seenIps = HashSet<String>()
+
+        // Put active network DNS first (so VPN split-DNS resolves properly), then physical fallback.
+        runCatching { cm.getLinkProperties(activeNet) }.getOrNull()?.dnsServers
+            ?.mapNotNull { it.hostAddress?.substringBefore('%')?.takeIf { s -> s.isNotBlank() } }
+            ?.let { dnsServers.addAll(it) }
+
+        for (net in targetNetworks) {
+            val props = runCatching { cm.getLinkProperties(net) }.getOrNull() ?: continue
+            props.dnsServers
+                .mapNotNull { it.hostAddress?.substringBefore('%')?.takeIf { s -> s.isNotBlank() } }
+                .forEach { dnsServers.add(it) }
+
+            val ifname = props.interfaceName?.trim().orEmpty().ifBlank { "net0" }
+            var ipv4: String? = null
+            var ipv6: String? = null
+            for (linkAddr in props.linkAddresses) {
+                val addr = linkAddr.address ?: continue
+                if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress) continue
+                val host = addr.hostAddress?.substringBefore('%')?.trim().orEmpty()
+                if (host.isEmpty()) continue
+                when (addr) {
+                    is Inet4Address -> if (ipv4 == null) ipv4 = host
+                    is Inet6Address -> if (ipv6 == null) ipv6 = host
+                }
+            }
+            ipv4?.let { ip ->
+                if (seenIps.add(ip)) {
+                    selectedIfnames.add(ifname)
+                    selectedIps.add(ip)
+                }
+            }
+            ipv6?.let { ip ->
+                if (seenIps.add(ip)) {
+                    selectedIfnames.add(ifname)
+                    selectedIps.add(ip)
+                }
+            }
+        }
+
         if (dnsServers.isNotEmpty()) {
             runCatching { BaresipNative.nativeSetDnsServers(dnsServers.toTypedArray()) }
         }
-
-        val ifname = props.interfaceName?.trim().orEmpty().ifBlank { "net0" }
-        var ipv4: String? = null
-        var ipv6: String? = null
-        for (linkAddr in props.linkAddresses) {
-            val addr = linkAddr.address ?: continue
-            if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress) continue
-            val host = addr.hostAddress?.substringBefore('%')?.trim().orEmpty()
-            if (host.isEmpty()) continue
-            when (addr) {
-                is Inet4Address -> if (ipv4 == null) ipv4 = host
-                is Inet6Address -> if (ipv6 == null) ipv6 = host
-            }
-        }
-        val selectedIps = buildList {
-            ipv4?.let { add(it) }
-            ipv6?.let { add(it) }
-        }
         if (selectedIps.isNotEmpty()) {
-            val ifnames = Array(selectedIps.size) { ifname }
-            runCatching { BaresipNative.nativeSetLocalAddresses(ifnames, selectedIps.toTypedArray()) }
+            runCatching {
+                BaresipNative.nativeSetLocalAddresses(
+                    selectedIfnames.toTypedArray(),
+                    selectedIps.toTypedArray(),
+                )
+            }
         }
         return selectedIps.size
     }
