@@ -39,7 +39,7 @@ val sipEngine =
         ?.trim()
         ?.lowercase()
         ?.takeIf { it == "baresip" || it == "pjsip" }
-        ?: "pjsip"
+        ?: "baresip"
 
 val appIdSuffix =
     (project.findProperty("appIdSuffix") as String? ?: System.getenv("SIMHUB_APP_ID_SUFFIX"))
@@ -91,7 +91,7 @@ android {
         resValue("string", "simhub_update_manifest_url", updateManifestUrl)
         buildConfigField("String", "SIP_ENGINE", "\"$sipEngine\"")
 
-        // PJSIP is built for both the x86_64 emulator and arm64 phones.
+        // Native SIP engines can be built for both x86_64 emulators and arm64 phones.
         ndk {
             abiFilters += requestedAbis
         }
