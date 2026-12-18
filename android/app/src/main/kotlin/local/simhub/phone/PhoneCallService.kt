@@ -29,6 +29,7 @@ import android.util.Log
 import local.simhub.phone.audio.AudioRouteHelper
 import local.simhub.phone.audio.DialpadFeedbackHelper
 import local.simhub.phone.audio.IncomingRingController
+import local.simhub.phone.audio.RecordingPlaybackHelper
 import local.simhub.phone.update.AppUpdateHelper
 import org.json.JSONArray
 import org.json.JSONObject
@@ -258,6 +259,12 @@ class PhoneCallService : Service() {
                 if (riskLevel.isNotEmpty()) put("risk_level", riskLevel)
                 if (riskTag.isNotEmpty()) put("risk_tag", riskTag)
                 if (endReason.isNotEmpty()) put("end_reason", endReason)
+                (endEvent["recording_path"] as? String)?.takeIf { it.isNotBlank() }?.let { recPath ->
+                    put("recording_path", recPath)
+                    (endEvent["recording_duration_ms"] as? Number)?.toLong()?.takeIf { it > 0L }?.let { dur ->
+                        put("recording_duration_ms", dur)
+                    }
+                }
                 endEvent["diagnostic"]?.let { put("diagnostic", it) }
             }
             val prefs = context.getSharedPreferences("simhub_phone", Context.MODE_PRIVATE)
@@ -754,6 +761,7 @@ class PhoneCallService : Service() {
 
     private fun startCallAudio() {
         if (audioManager != null) return
+        RecordingPlaybackHelper.stop(notify = true)
         val audio = getSystemService(AudioManager::class.java)
         audioManager = audio
         audio.mode = AudioManager.MODE_IN_COMMUNICATION

@@ -39,6 +39,7 @@ data class SoundSettings(
     val dialpadToneEnabled: Boolean = true,
     val callStateVibrate: Boolean = true,
     val aiNoiseSuppression: Boolean = true,
+    val autoRecordCalls: Boolean = false,
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "ringtone_mode" to ringtoneMode,
@@ -57,6 +58,7 @@ data class SoundSettings(
         "dialpad_tone_enabled" to dialpadToneEnabled,
         "call_state_vibrate" to callStateVibrate,
         "ai_noise_suppression" to aiNoiseSuppression,
+        "auto_record_calls" to autoRecordCalls,
     )
 
     companion object {
@@ -181,6 +183,7 @@ object SoundSettingsStore {
             "system_ring_volume_pct" to ringVolumePct,
             "has_vibrator" to hasVibrator,
             "ai_noise_suppression_supported" to aiNoiseSupported,
+            "call_recording_supported" to aiNoiseSupported,
         )
     }
 
@@ -388,6 +391,7 @@ object SoundSettingsStore {
             dialpadToneEnabled = map["dialpad_tone_enabled"] != false,
             callStateVibrate = map["call_state_vibrate"] != false,
             aiNoiseSuppression = map["ai_noise_suppression"] != false,
+            autoRecordCalls = map["auto_record_calls"] == true,
         )
     }
 
@@ -408,6 +412,7 @@ object SoundSettingsStore {
         dialpadToneEnabled = obj.optBoolean("dialpad_tone_enabled", true),
         callStateVibrate = obj.optBoolean("call_state_vibrate", true),
         aiNoiseSuppression = obj.optBoolean("ai_noise_suppression", true),
+        autoRecordCalls = obj.optBoolean("auto_record_calls", false),
     )
 
     private fun toJson(s: SoundSettings): JSONObject = JSONObject().apply {
@@ -427,6 +432,7 @@ object SoundSettingsStore {
         put("dialpad_tone_enabled", s.dialpadToneEnabled)
         put("call_state_vibrate", s.callStateVibrate)
         put("ai_noise_suppression", s.aiNoiseSuppression)
+        put("auto_record_calls", s.autoRecordCalls)
     }
 
     private fun normalizeMode(raw: String?): String {

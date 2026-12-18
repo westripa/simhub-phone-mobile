@@ -60,6 +60,8 @@ class CallRecord {
     this.riskTag,
     this.endReason,
     this.diagnostic,
+    this.recordingPath,
+    this.recordingDurationMs,
   });
 
   final String id;
@@ -76,6 +78,28 @@ class CallRecord {
   final String? riskTag;
   final String? endReason;
   final String? diagnostic;
+  final String? recordingPath;
+  final int? recordingDurationMs;
+
+  bool get hasRecording =>
+      recordingPath != null && recordingPath!.trim().isNotEmpty;
+
+  CallRecord copyWithoutRecording() => CallRecord(
+        id: id,
+        peer: peer,
+        direction: direction,
+        outcome: outcome,
+        startedAt: startedAt,
+        lineLabel: lineLabel,
+        duration: duration,
+        ownNumber: ownNumber,
+        transferSource: transferSource,
+        transferReason: transferReason,
+        riskLevel: riskLevel,
+        riskTag: riskTag,
+        endReason: endReason,
+        diagnostic: diagnostic,
+      );
 
   Map<String, Object?> toJson() => {
         'id': id,
@@ -94,6 +118,10 @@ class CallRecord {
         if (riskTag != null && riskTag!.isNotEmpty) 'risk_tag': riskTag,
         'diagnostic': ?diagnostic,
         if (endReason != null && endReason!.isNotEmpty) 'end_reason': endReason,
+        if (recordingPath != null && recordingPath!.isNotEmpty)
+          'recording_path': recordingPath,
+        if (recordingDurationMs != null && recordingDurationMs! > 0)
+          'recording_duration_ms': recordingDurationMs,
       };
 
   factory CallRecord.fromJson(Map<String, Object?> map) {
@@ -125,6 +153,10 @@ class CallRecord {
       riskTag: _optionalString(map['risk_tag']),
       endReason: _optionalString(map['end_reason']),
       diagnostic: _optionalString(map['diagnostic']),
+      recordingPath: _optionalString(map['recording_path']),
+      recordingDurationMs: map['recording_duration_ms'] is num
+          ? (map['recording_duration_ms'] as num).toInt()
+          : null,
     );
   }
 }

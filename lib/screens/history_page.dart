@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../models/phone_models.dart';
@@ -27,7 +29,15 @@ class _HistoryPageState extends State<HistoryPage> {
 
   @override
   Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: widget.controller,
+      builder: (context, _) => _buildBody(context),
+    );
+  }
+
+  Widget _buildBody(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final playback = widget.controller.recordingPlayback;
     final all = widget.controller.history;
     final missed = all.where((item) =>
         item.outcome == CallOutcome.missed ||
@@ -117,64 +127,104 @@ class _HistoryPageState extends State<HistoryPage> {
                       if (record.duration != null) formatDuration(record.duration!),
                     ];
                     return Card(
-                      child: ListTile(
-                        contentPadding:
-                            const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-                        leading: CircleAvatar(
-                          radius: 20,
-                          backgroundColor: iconColor.withValues(alpha: 0.12),
-                          child: Icon(
-                            record.direction == CallDirection.incoming
-                                ? Icons.call_received
-                                : Icons.call_made,
-                            color: iconColor,
-                            size: 19,
-                          ),
-                        ),
-                        title: Text(
-                          record.peer,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w600,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                        subtitle: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              metaParts.join(' · '),
-                              style: TextStyle(color: colors.onSurfaceVariant),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ListTile(
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 4,
                             ),
-                            if (record.endReason != null &&
-                                record.endReason!.isNotEmpty)
-                              Padding(
-                                padding: const EdgeInsets.only(top: 2),
-                                child: Text(
-                                  record.endReason!,
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .bodySmall
-                                      ?.copyWith(
-                                        color: record.outcome ==
-                                                CallOutcome.rejected
-                                            ? colors.tertiary
-                                            : colors.error,
-                                      ),
+                            leading: CircleAvatar(
+                              radius: 20,
+                              backgroundColor: iconColor.withValues(alpha: 0.12),
+                              child: Icon(
+                                record.direction == CallDirection.incoming
+                                    ? Icons.call_received
+                                    : Icons.call_made,
+                                color: iconColor,
+                                size: 19,
+                              ),
+                            ),
+                            title: Text(
+                              record.peer,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontFeatures: [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                            subtitle: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  metaParts.join(' · '),
+                                  style: TextStyle(
+                                    color: colors.onSurfaceVariant,
+                                  ),
+                                ),
+                                if (record.endReason != null &&
+                                    record.endReason!.isNotEmpty)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 2),
+                                    child: Text(
+                                      record.endReason!,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall
+                                          ?.copyWith(
+                                            color: record.outcome ==
+                                                    CallOutcome.rejected
+                                                ? colors.tertiary
+                                                : colors.error,
+                                          ),
+                                    ),
+                                  ),
+                                if (record.diagnostic case final detail?)
+                                  SelectableText(
+                                    detail,
+                                    style:
+                                        Theme.of(context).textTheme.labelSmall,
+                                  ),
+                              ],
+                            ),
+                            trailing: IconButton(
+                              tooltip: '回拨',
+                              onPressed: () =>
+                                  widget.onSelectNumber(record.peer),
+                              icon: Icon(
+                                Icons.call_outlined,
+                                color: colors.primary,
+                              ),
+                            ),
+                          ),
+                          if (record.hasRecording)
+                            _RecordingBar(
+                              record: record,
+                              isPlaying: playback.playing &&
+                                  playback.path == record.recordingPath,
+                              positionMs: playback.path == record.recordingPath
+                                  ? playback.positionMs
+                                  : 0,
+                              totalMs: playback.path == record.recordingPath &&
+                                      playback.durationMs > 0
+                                  ? playback.durationMs
+                                  : (record.recordingDurationMs ?? 0),
+                              onTogglePlay: () => unawaited(
+                                widget.controller.toggleRecordingPlayback(
+                                  record.recordingPath!,
                                 ),
                               ),
-                            if (record.diagnostic case final detail?)
-                              SelectableText(
-                                detail,
-                                style: Theme.of(context).textTheme.labelSmall,
+                              onShare: () => unawaited(
+                                widget.controller.shareRecording(
+                                  record.recordingPath!,
+                                ),
                               ),
-                          ],
-                        ),
-                        trailing: IconButton(
-                          tooltip: '回拨',
-                          onPressed: () => widget.onSelectNumber(record.peer),
-                          icon: Icon(Icons.call_outlined, color: colors.primary),
-                        ),
+                              onDelete: () => unawaited(
+                                widget.controller.deleteCallRecording(record),
+                              ),
+                            ),
+                        ],
                       ),
                     );
                   },
@@ -234,6 +284,91 @@ class _EmptyHistory extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _RecordingBar extends StatelessWidget {
+  const _RecordingBar({
+    required this.record,
+    required this.isPlaying,
+    required this.positionMs,
+    required this.totalMs,
+    required this.onTogglePlay,
+    required this.onShare,
+    required this.onDelete,
+  });
+
+  final CallRecord record;
+  final bool isPlaying;
+  final int positionMs;
+  final int totalMs;
+  final VoidCallback onTogglePlay;
+  final VoidCallback onShare;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final totalLabel = totalMs > 0
+        ? formatDuration(Duration(milliseconds: totalMs))
+        : '';
+    final statusText = isPlaying
+        ? '播放中 · ${formatDuration(Duration(milliseconds: positionMs))}${totalLabel.isNotEmpty ? ' / $totalLabel' : ''}'
+        : '通话录音${totalLabel.isNotEmpty ? ' · $totalLabel' : ''}';
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerHighest.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: isPlaying ? '停止播放' : '播放录音',
+            visualDensity: VisualDensity.compact,
+            onPressed: onTogglePlay,
+            icon: Icon(
+              isPlaying ? Icons.stop_circle_outlined : Icons.play_circle_outline,
+              color: isPlaying ? colors.error : colors.primary,
+              size: 22,
+            ),
+          ),
+          Expanded(
+            child: Text(
+              statusText,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: colors.onSurface,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+            ),
+          ),
+          IconButton(
+            tooltip: '导出录音',
+            visualDensity: VisualDensity.compact,
+            onPressed: onShare,
+            icon: Icon(
+              Icons.share_outlined,
+              color: colors.onSurfaceVariant,
+              size: 19,
+            ),
+          ),
+          IconButton(
+            tooltip: '删除录音',
+            visualDensity: VisualDensity.compact,
+            onPressed: onDelete,
+            icon: Icon(
+              Icons.delete_outline,
+              color: colors.onSurfaceVariant,
+              size: 19,
+            ),
+          ),
+        ],
       ),
     );
   }

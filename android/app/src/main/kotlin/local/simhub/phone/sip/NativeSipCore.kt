@@ -32,6 +32,7 @@ interface NativeSipCore {
     fun hangup(callId: String? = null)
     fun setMute(value: Boolean)
     fun setHold(value: Boolean)
+    fun setRecording(enabled: Boolean): Boolean = false
     fun setAudioRoute(route: String)
     fun syncHardwareAudioRoute(route: String)
     fun emitAudioRoutes(routes: List<Map<String, Any?>>)

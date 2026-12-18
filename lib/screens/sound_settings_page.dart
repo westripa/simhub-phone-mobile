@@ -524,23 +524,43 @@ class _SoundSettingsPageState extends State<SoundSettingsPage>
                   ],
                 ),
               ),
-              if (env.aiNoiseSuppressionSupported) ...[
+              if (env.aiNoiseSuppressionSupported ||
+                  env.callRecordingSupported) ...[
                 const SizedBox(height: 18),
                 const _SectionHeader(
                   icon: Icons.graphic_eq_outlined,
-                  title: '通话语音增强',
+                  title: '通话语音与录音',
                 ),
                 const SizedBox(height: 8),
                 Card(
-                  child: SwitchListTile(
-                    title: const Text('AI 语音降噪（RNNoise）'),
-                    subtitle: const Text(
-                      '实时滤除环境风噪、键盘声与底噪（通话中可随时切换；关闭后仍保留防喷麦高通滤波）',
-                    ),
-                    value: settings.aiNoiseSuppression,
-                    onChanged: (value) => controller.updateSoundSettings(
-                      settings.copyWith(aiNoiseSuppression: value),
-                    ),
+                  child: Column(
+                    children: [
+                      if (env.aiNoiseSuppressionSupported)
+                        SwitchListTile(
+                          title: const Text('AI 语音降噪（RNNoise）'),
+                          subtitle: const Text(
+                            '实时滤除环境风噪、键盘声与底噪（通话中可随时切换；关闭后仍保留防喷麦高通滤波）',
+                          ),
+                          value: settings.aiNoiseSuppression,
+                          onChanged: (value) => controller.updateSoundSettings(
+                            settings.copyWith(aiNoiseSuppression: value),
+                          ),
+                        ),
+                      if (env.aiNoiseSuppressionSupported &&
+                          env.callRecordingSupported)
+                        const Divider(height: 1),
+                      if (env.callRecordingSupported)
+                        SwitchListTile(
+                          title: const Text('通话自动录音'),
+                          subtitle: const Text(
+                            '通话接通后自动录下双向高清立体声（左自己 / 右对方，.m4a），仅存于本机通话记录，可随时回放或导出',
+                          ),
+                          value: settings.autoRecordCalls,
+                          onChanged: (value) => controller.updateSoundSettings(
+                            settings.copyWith(autoRecordCalls: value),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
               ],

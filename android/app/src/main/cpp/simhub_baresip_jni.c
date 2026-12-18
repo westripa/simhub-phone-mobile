@@ -24,12 +24,121 @@ typedef struct SimhubDsp SimhubDsp;
 extern SimhubDsp *simhub_dsp_create(uint32_t sample_rate);
 extern void simhub_dsp_process_tx_i16(SimhubDsp *ctx, int16_t *samples, size_t len, bool enable_denoise);
 extern void simhub_dsp_destroy(SimhubDsp *ctx);
+#endif
 
 static atomic_bool g_denoise_enabled = true;
 
+/*
+ * Lock-free single-producer/single-consumer PCM ring buffers for stereo call recording
+ * (L = local TX after DSP, R = remote RX before playback). Audio threads only perform
+ * non-blocking memory copies so recording I/O can never stall real-time voice.
+ */
+#define REC_RING_CAP 65536u
+#define REC_RING_MASK (REC_RING_CAP - 1u)
+
+struct rec_ring {
+    int16_t buf[REC_RING_CAP];
+    atomic_uint_fast32_t head;
+    atomic_uint_fast32_t tail;
+    atomic_uint_fast32_t srate;
+};
+
+static atomic_bool g_rec_active = false;
+static struct rec_ring g_rec_tx;
+static struct rec_ring g_rec_rx;
+
+static void rec_ring_reset(struct rec_ring *r) {
+    atomic_store_explicit(&r->tail, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->head, 0, memory_order_release);
+    atomic_store_explicit(&r->srate, 48000, memory_order_relaxed);
+}
+
+static uint32_t rec_ring_avail(const struct rec_ring *r) {
+    uint32_t head = atomic_load_explicit(&r->head, memory_order_acquire);
+    uint32_t tail = atomic_load_explicit(&r->tail, memory_order_relaxed);
+    return head - tail;
+}
+
+static void rec_ring_push_mono(struct rec_ring *r, const int16_t *src, size_t count, uint8_t ch, uint32_t srate) {
+    if (!src || count == 0 || ch == 0) return;
+    if (srate > 0) {
+        atomic_store_explicit(&r->srate, srate, memory_order_relaxed);
+    }
+    size_t frames = count / ch;
+    uint32_t head = atomic_load_explicit(&r->head, memory_order_relaxed);
+    uint32_t tail = atomic_load_explicit(&r->tail, memory_order_acquire);
+    uint32_t free_slots = REC_RING_CAP - (head - tail);
+    if (frames > free_slots) {
+        frames = free_slots;
+    }
+    if (ch == 1) {
+        for (size_t i = 0; i < frames; i++) {
+            r->buf[(head + (uint32_t)i) & REC_RING_MASK] = src[i];
+        }
+    } else {
+        for (size_t i = 0; i < frames; i++) {
+            int32_t sum = 0;
+            for (uint8_t c = 0; c < ch; c++) {
+                sum += src[i * ch + c];
+            }
+            r->buf[(head + (uint32_t)i) & REC_RING_MASK] = (int16_t)(sum / ch);
+        }
+    }
+    atomic_store_explicit(&r->head, head + (uint32_t)frames, memory_order_release);
+}
+
+static uint32_t rec_ring_pop_resampled(struct rec_ring *r, int16_t *dst, uint32_t out_frames, uint32_t target_srate) {
+    uint32_t in_srate = atomic_load_explicit(&r->srate, memory_order_relaxed);
+    if (in_srate == 0) in_srate = target_srate;
+    uint32_t head = atomic_load_explicit(&r->head, memory_order_acquire);
+    uint32_t tail = atomic_load_explicit(&r->tail, memory_order_relaxed);
+    uint32_t avail = head - tail;
+    if (avail == 0 || out_frames == 0) return 0;
+
+    if (in_srate == target_srate) {
+        uint32_t take = avail < out_frames ? avail : out_frames;
+        for (uint32_t i = 0; i < take; i++) {
+            dst[i] = r->buf[(tail + i) & REC_RING_MASK];
+        }
+        atomic_store_explicit(&r->tail, tail + take, memory_order_release);
+        return take;
+    }
+
+    /* Linear resampling when codec sample rate differs from target (e.g. 8k/16k -> 48k). */
+    double ratio = (double)in_srate / (double)target_srate;
+    uint32_t max_out = (uint32_t)((double)avail / ratio);
+    if (max_out > out_frames) max_out = out_frames;
+    if (max_out == 0) return 0;
+
+    uint32_t consumed = 0;
+    for (uint32_t i = 0; i < max_out; i++) {
+        double src_pos = (double)i * ratio;
+        uint32_t idx0 = (uint32_t)src_pos;
+        if (idx0 >= avail) idx0 = avail - 1;
+        uint32_t idx1 = (idx0 + 1 < avail) ? (idx0 + 1) : idx0;
+        double frac = src_pos - (double)idx0;
+        int16_t s0 = r->buf[(tail + idx0) & REC_RING_MASK];
+        int16_t s1 = r->buf[(tail + idx1) & REC_RING_MASK];
+        dst[i] = (int16_t)((double)s0 * (1.0 - frac) + (double)s1 * frac);
+    }
+    consumed = (uint32_t)((double)max_out * ratio);
+    if (consumed > avail) consumed = avail;
+    if (consumed == 0 && max_out > 0) consumed = 1;
+    atomic_store_explicit(&r->tail, tail + consumed, memory_order_release);
+    return max_out;
+}
+
 struct simhub_dsp_enc {
     struct aufilt_enc_st af; /* base class */
+#ifdef SIMHUB_HAS_RUST_DSP
     SimhubDsp *dsp;
+#endif
+    uint32_t srate;
+    uint8_t ch;
+};
+
+struct simhub_dsp_dec {
+    struct aufilt_dec_st af; /* base class */
     uint32_t srate;
     uint8_t ch;
 };
@@ -37,10 +146,17 @@ struct simhub_dsp_enc {
 static void simhub_dsp_enc_destructor(void *arg) {
     struct simhub_dsp_enc *st = (struct simhub_dsp_enc *)arg;
     list_unlink(&st->af.le);
+#ifdef SIMHUB_HAS_RUST_DSP
     if (st->dsp) {
         simhub_dsp_destroy(st->dsp);
         st->dsp = NULL;
     }
+#endif
+}
+
+static void simhub_dsp_dec_destructor(void *arg) {
+    struct simhub_dsp_dec *st = (struct simhub_dsp_dec *)arg;
+    list_unlink(&st->af.le);
 }
 
 static int simhub_dsp_enc_update(
@@ -54,18 +170,22 @@ static int simhub_dsp_enc_update(
     (void)af;
     (void)au;
     if (!stp || !prm) return EINVAL;
-    if (prm->fmt != AUFMT_S16LE || prm->ch != 1) {
+    if (prm->fmt != AUFMT_S16LE || prm->ch == 0) {
         return 0;
     }
     struct simhub_dsp_enc *st = mem_zalloc(sizeof(*st), simhub_dsp_enc_destructor);
     if (!st) return ENOMEM;
     st->srate = prm->srate;
     st->ch = prm->ch;
-    st->dsp = simhub_dsp_create(prm->srate);
-    if (!st->dsp) {
-        mem_deref(st);
-        return ENOMEM;
+#ifdef SIMHUB_HAS_RUST_DSP
+    if (prm->ch == 1) {
+        st->dsp = simhub_dsp_create(prm->srate);
+        if (!st->dsp) {
+            mem_deref(st);
+            return ENOMEM;
+        }
     }
+#endif
     *stp = (struct aufilt_enc_st *)st;
     LOGI("simhub_dsp TX aufilt active: srate=%u ch=%u denoise=%d",
          prm->srate, prm->ch, atomic_load(&g_denoise_enabled) ? 1 : 0);
@@ -74,15 +194,67 @@ static int simhub_dsp_enc_update(
 
 static int simhub_dsp_enc_process(struct aufilt_enc_st *st, struct auframe *af) {
     struct simhub_dsp_enc *enc = (struct simhub_dsp_enc *)st;
-    if (!enc || !enc->dsp || !af || !af->sampv || af->sampc == 0) {
+    if (!enc || !af || !af->sampv || af->sampc == 0) {
         return 0;
     }
-    if (af->fmt == AUFMT_S16LE && af->ch == 1) {
-        simhub_dsp_process_tx_i16(
-            enc->dsp,
-            (int16_t *)af->sampv,
+    if (af->fmt == AUFMT_S16LE) {
+#ifdef SIMHUB_HAS_RUST_DSP
+        if (enc->dsp && af->ch == 1) {
+            simhub_dsp_process_tx_i16(
+                enc->dsp,
+                (int16_t *)af->sampv,
+                af->sampc,
+                atomic_load(&g_denoise_enabled)
+            );
+        }
+#endif
+        if (atomic_load_explicit(&g_rec_active, memory_order_acquire)) {
+            rec_ring_push_mono(
+                &g_rec_tx,
+                (const int16_t *)af->sampv,
+                af->sampc,
+                af->ch,
+                af->srate > 0 ? af->srate : enc->srate
+            );
+        }
+    }
+    return 0;
+}
+
+static int simhub_dsp_dec_update(
+    struct aufilt_dec_st **stp,
+    void **ctx,
+    const struct aufilt *af,
+    struct aufilt_prm *prm,
+    const struct audio *au
+) {
+    (void)ctx;
+    (void)af;
+    (void)au;
+    if (!stp || !prm) return EINVAL;
+    if (prm->fmt != AUFMT_S16LE || prm->ch == 0) {
+        return 0;
+    }
+    struct simhub_dsp_dec *st = mem_zalloc(sizeof(*st), simhub_dsp_dec_destructor);
+    if (!st) return ENOMEM;
+    st->srate = prm->srate;
+    st->ch = prm->ch;
+    *stp = (struct aufilt_dec_st *)st;
+    return 0;
+}
+
+static int simhub_dsp_dec_process(struct aufilt_dec_st *st, struct auframe *af) {
+    struct simhub_dsp_dec *dec = (struct simhub_dsp_dec *)st;
+    if (!dec || !af || !af->sampv || af->sampc == 0) {
+        return 0;
+    }
+    if (af->fmt == AUFMT_S16LE && atomic_load_explicit(&g_rec_active, memory_order_acquire)) {
+        rec_ring_push_mono(
+            &g_rec_rx,
+            (const int16_t *)af->sampv,
             af->sampc,
-            atomic_load(&g_denoise_enabled)
+            af->ch,
+            af->srate > 0 ? af->srate : dec->srate
         );
     }
     return 0;
@@ -92,11 +264,10 @@ static struct aufilt g_simhub_dsp_filt = {
     .name = "simhub_dsp",
     .encupdh = simhub_dsp_enc_update,
     .ench = simhub_dsp_enc_process,
+    .decupdh = simhub_dsp_dec_update,
+    .dech = simhub_dsp_dec_process,
 };
 static bool g_simhub_dsp_registered = false;
-#else
-static atomic_bool g_denoise_enabled = true;
-#endif
 
 static JavaVM *g_jvm = NULL;
 static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -639,12 +810,10 @@ Java_local_simhub_phone_sip_BaresipNative_nativeStart(
         goto fail;
     }
 
-#ifdef SIMHUB_HAS_RUST_DSP
     if (!g_simhub_dsp_registered) {
         aufilt_register(baresip_aufiltl(), &g_simhub_dsp_filt);
         g_simhub_dsp_registered = true;
     }
-#endif
 
     err = ua_init("SimHubPhone/baresip", true, true, true);
     if (err != 0) {
@@ -687,12 +856,10 @@ fail_ua:
     ua_close();
     mod_close();
 fail_baresip:
-#ifdef SIMHUB_HAS_RUST_DSP
     if (g_simhub_dsp_registered) {
         aufilt_unregister(&g_simhub_dsp_filt);
         g_simhub_dsp_registered = false;
     }
-#endif
     baresip_close();
 fail:
     log_unregister_handler(&g_android_log);
@@ -729,15 +896,14 @@ Java_local_simhub_phone_sip_BaresipNative_nativeStop(JNIEnv *env, jobject thiz) 
         g_re_thread_started = false;
     }
 
+    atomic_store_explicit(&g_rec_active, false, memory_order_release);
     bevent_unregister(on_bevent);
     ua_close();
     mod_close();
-#ifdef SIMHUB_HAS_RUST_DSP
     if (g_simhub_dsp_registered) {
         aufilt_unregister(&g_simhub_dsp_filt);
         g_simhub_dsp_registered = false;
     }
-#endif
     baresip_close();
     log_unregister_handler(&g_android_log);
     libre_close();
@@ -1134,4 +1300,92 @@ Java_local_simhub_phone_sip_BaresipNative_nativeSetNoiseSuppression(
     (void)thiz;
     atomic_store(&g_denoise_enabled, enabled == JNI_TRUE);
     LOGI("simhub_dsp noise suppression=%d", enabled == JNI_TRUE ? 1 : 0);
+}
+
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeStartRecording(
+    JNIEnv *env,
+    jobject thiz
+) {
+    (void)env;
+    (void)thiz;
+    if (!atomic_load(&g_running)) return -1;
+    atomic_store_explicit(&g_rec_active, false, memory_order_release);
+    rec_ring_reset(&g_rec_tx);
+    rec_ring_reset(&g_rec_rx);
+    atomic_store_explicit(&g_rec_active, true, memory_order_release);
+    LOGI("simhub call recording tap started");
+    return 0;
+}
+
+JNIEXPORT void JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeStopRecording(
+    JNIEnv *env,
+    jobject thiz
+) {
+    (void)env;
+    (void)thiz;
+    atomic_store_explicit(&g_rec_active, false, memory_order_release);
+    LOGI("simhub call recording tap stopped");
+}
+
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeDrainRecordingStereo(
+    JNIEnv *env,
+    jobject thiz,
+    jshortArray jOutStereo,
+    jint targetSampleRate,
+    jboolean jFlush
+) {
+    (void)thiz;
+    if (!jOutStereo || targetSampleRate <= 0) return 0;
+    jsize out_len = (*env)->GetArrayLength(env, jOutStereo);
+    uint32_t max_frames = (uint32_t)(out_len / 2);
+    if (max_frames == 0) return 0;
+    if (max_frames > 4096u) max_frames = 4096u;
+
+    uint32_t tx_srate = atomic_load_explicit(&g_rec_tx.srate, memory_order_relaxed);
+    uint32_t rx_srate = atomic_load_explicit(&g_rec_rx.srate, memory_order_relaxed);
+    if (tx_srate == 0) tx_srate = (uint32_t)targetSampleRate;
+    if (rx_srate == 0) rx_srate = (uint32_t)targetSampleRate;
+
+    uint32_t tx_avail_out = (uint32_t)(((uint64_t)rec_ring_avail(&g_rec_tx) * (uint64_t)targetSampleRate) / tx_srate);
+    uint32_t rx_avail_out = (uint32_t)(((uint64_t)rec_ring_avail(&g_rec_rx) * (uint64_t)targetSampleRate) / rx_srate);
+
+    bool flush = (jFlush == JNI_TRUE);
+    uint32_t chunk_frames = (uint32_t)(targetSampleRate / 50); /* 20 ms = 960 frames @ 48k */
+    if (chunk_frames > max_frames) chunk_frames = max_frames;
+
+    uint32_t frames = 0;
+    if (flush) {
+        frames = tx_avail_out > rx_avail_out ? tx_avail_out : rx_avail_out;
+        if (frames > max_frames) frames = max_frames;
+    } else if (tx_avail_out >= chunk_frames && rx_avail_out >= chunk_frames) {
+        /* Both TX and RX ready: drain lockstep chunk. */
+        frames = tx_avail_out < rx_avail_out ? tx_avail_out : rx_avail_out;
+        if (frames > max_frames) frames = max_frames;
+    } else if (tx_avail_out >= chunk_frames * 3u || rx_avail_out >= chunk_frames * 3u) {
+        /* One side is muted/silent (>= 60 ms lead): drain one 20 ms chunk padding silent side. */
+        frames = chunk_frames;
+    } else {
+        return 0;
+    }
+
+    if (frames == 0) return 0;
+
+    int16_t tx_tmp[4096];
+    int16_t rx_tmp[4096];
+    int16_t stereo_tmp[8192];
+
+    uint32_t tx_got = rec_ring_pop_resampled(&g_rec_tx, tx_tmp, frames, (uint32_t)targetSampleRate);
+    uint32_t rx_got = rec_ring_pop_resampled(&g_rec_rx, rx_tmp, frames, (uint32_t)targetSampleRate);
+    uint32_t actual = tx_got > rx_got ? tx_got : rx_got;
+    if (actual == 0) return 0;
+
+    for (uint32_t i = 0; i < actual; i++) {
+        stereo_tmp[i * 2] = (i < tx_got) ? tx_tmp[i] : 0;      /* Left  = Local TX */
+        stereo_tmp[i * 2 + 1] = (i < rx_got) ? rx_tmp[i] : 0;  /* Right = Remote RX */
+    }
+    (*env)->SetShortArrayRegion(env, jOutStereo, 0, (jsize)(actual * 2), stereo_tmp);
+    return (jint)actual;
 }

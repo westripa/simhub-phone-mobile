@@ -399,6 +399,55 @@ void main() {
     expect(controller.soundSettings.aiNoiseSuppression, isFalse);
     expect(core.soundSettings.aiNoiseSuppression, isFalse);
   });
+
+  testWidgets('SoundSettingsPage toggles auto-record and CallRecord round-trips recording metadata', (
+    tester,
+  ) async {
+    _setPhoneViewport(tester);
+    final core = FakePhoneCore()
+      ..soundEnvironment = const SoundEnvironment(
+        supported: true,
+        aiNoiseSuppressionSupported: true,
+        callRecordingSupported: true,
+      );
+    final controller = PhoneController(core: core, history: []);
+    addTearDown(controller.dispose);
+    await controller.start();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SoundSettingsPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final autoRecFinder = find.text('通话自动录音');
+    await tester.scrollUntilVisible(autoRecFinder, 250);
+    expect(autoRecFinder, findsOneWidget);
+    expect(controller.soundSettings.autoRecordCalls, isFalse);
+
+    await tester.tap(autoRecFinder);
+    await tester.pumpAndSettle();
+    expect(controller.soundSettings.autoRecordCalls, isTrue);
+    expect(core.soundSettings.autoRecordCalls, isTrue);
+
+    final rec = CallRecord(
+      id: 'rec-1',
+      peer: '15550100010',
+      direction: CallDirection.outgoing,
+      outcome: CallOutcome.completed,
+      startedAt: DateTime.utc(2026, 12, 18, 10, 0),
+      lineLabel: '测试线路',
+      duration: const Duration(seconds: 38),
+      recordingPath: '/data/user/0/local.simhub.phone.baresip/files/recordings/call_1.m4a',
+      recordingDurationMs: 36500,
+    );
+    final restored = CallRecord.fromJson(rec.toJson());
+    expect(restored.hasRecording, isTrue);
+    expect(restored.recordingPath, rec.recordingPath);
+    expect(restored.recordingDurationMs, 36500);
+    expect(restored.copyWithoutRecording().hasRecording, isFalse);
+  });
 }
 
 class _BottomInsetFakeCore extends FakePhoneCore {

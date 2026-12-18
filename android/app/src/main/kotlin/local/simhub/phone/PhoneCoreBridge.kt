@@ -9,8 +9,10 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import local.simhub.phone.audio.AudioRouteHelper
+import local.simhub.phone.audio.CallRecorder
 import local.simhub.phone.audio.DialpadFeedbackHelper
 import local.simhub.phone.audio.IncomingRingController
+import local.simhub.phone.audio.RecordingPlaybackHelper
 import local.simhub.phone.audio.SoundSettingsStore
 import local.simhub.phone.push.PushWakeupCoordinator
 import local.simhub.phone.sip.OutgoingDial
@@ -39,6 +41,7 @@ class PhoneCoreBridge(
         methods.setMethodCallHandler(this)
         events.setStreamHandler(this)
         PhoneRuntime.bridge = this
+        RecordingPlaybackHelper.setEventSink { emitFromService(it) }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -161,6 +164,32 @@ class PhoneCoreBridge(
                 }
                 "setHold" -> {
                     requireCore().setHold(call.argument<Boolean>("held") == true)
+                    result.success(null)
+                }
+                "setRecording" -> {
+                    val ok = requireCore().setRecording(call.argument<Boolean>("enabled") == true)
+                    result.success(ok)
+                }
+                "playRecording" -> {
+                    val path = call.argument<String>("path").orEmpty()
+                    result.success(RecordingPlaybackHelper.play(requireContext(), path))
+                }
+                "stopRecordingPlayback" -> {
+                    RecordingPlaybackHelper.stop(notify = true)
+                    result.success(null)
+                }
+                "shareRecording" -> {
+                    val path = call.argument<String>("path").orEmpty()
+                    result.success(CallRecorder.shareRecording(requireContext(), path))
+                }
+                "deleteRecording" -> {
+                    val path = call.argument<String>("path").orEmpty()
+                    RecordingPlaybackHelper.stop(notify = true)
+                    result.success(CallRecorder.deleteRecording(requireContext(), path))
+                }
+                "clearRecordings" -> {
+                    RecordingPlaybackHelper.stop(notify = true)
+                    CallRecorder.clearAllRecordings(requireContext())
                     result.success(null)
                 }
                 "setAudioRoute" -> {
@@ -407,6 +436,8 @@ class PhoneCoreBridge(
     }
 
     override fun onCancel(arguments: Any?) {
+        RecordingPlaybackHelper.stop(notify = false)
+        RecordingPlaybackHelper.setEventSink(null)
         eventSink = null
         if (PhoneRuntime.bridge === this) PhoneRuntime.bridge = null
     }

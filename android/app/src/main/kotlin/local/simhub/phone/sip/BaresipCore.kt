@@ -16,6 +16,7 @@ import android.util.Log
 import local.simhub.phone.PhoneRuntime
 import local.simhub.phone.StoredSipAccount
 import local.simhub.phone.audio.AudioRouteHelper
+import local.simhub.phone.audio.CallRecorder
 import local.simhub.phone.audio.SoundSettingsStore
 import java.io.File
 import java.net.Inet4Address
@@ -54,6 +55,10 @@ private class ActiveBaresipCall(
     var lineLabel: String = ""
     var phase: String = if (incoming) "incoming" else "dialing"
     var held: Boolean = false
+    var recording: Boolean = false
+    var recordingStartedAt: String? = null
+    var lastRecordingPath: String? = null
+    var lastRecordingDurationMs: Long? = null
     var lineId: String? = null
     var transferSource: String? = null
     var transferReason: String? = null
@@ -123,6 +128,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     private var pendingRegRefreshAfterCall = false
 
     private var activeCall: ActiveBaresipCall? = null
+    private val callRecorder = CallRecorder()
     @Volatile
     private var muted = false
     private var currentAudioRoute = "earpiece"
@@ -620,6 +626,45 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         if (snapshot != null) emit(snapshot)
     }
 
+    override fun setRecording(enabled: Boolean): Boolean {
+        val ctx = PhoneRuntime.context ?: return false
+        val call = synchronized(callLock) {
+            activeCall?.takeIf { !it.disconnected && it.phase == "active" }
+        } ?: return false
+        if (enabled) {
+            if (call.recording) return true
+            val ok = callRecorder.start(ctx, call.peer)
+            if (!ok) return false
+            val snapshot = synchronized(callLock) {
+                val cur = activeCall?.takeIf { it.callUid == call.callUid && !it.disconnected }
+                    ?: return@synchronized null
+                cur.recording = true
+                cur.recordingStartedAt = Instant.now().toString()
+                callEvent(cur)
+            }
+            if (snapshot != null) emit(snapshot)
+            return true
+        } else {
+            val res = callRecorder.stop()
+            val snapshot = synchronized(callLock) {
+                val cur = activeCall?.takeIf { it.callUid == call.callUid && !it.disconnected }
+                if (cur != null) {
+                    cur.recording = false
+                    cur.recordingStartedAt = null
+                    if (res != null) {
+                        cur.lastRecordingPath = res.path
+                        cur.lastRecordingDurationMs = res.durationMs
+                    }
+                    callEvent(cur)
+                } else {
+                    null
+                }
+            }
+            if (snapshot != null) emit(snapshot)
+            return true
+        }
+    }
+
     override fun setAudioRoute(route: String) {
         val normalized = AudioRouteHelper.normalizeRoute(route)
         pendingUserAudioRoute = normalized
@@ -837,6 +882,10 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
                 updateActiveCallPhase(uaPtr, callPtr, sipCallId, "active", peerUri)
                 if (muted && callPtr != 0L) {
                     runCatching { BaresipNative.nativeSetMute(callPtr, true) }
+                }
+                val ctx = PhoneRuntime.context
+                if (ctx != null && SoundSettingsStore.load(ctx).autoRecordCalls) {
+                    main.post { setRecording(true) }
                 }
             }
             "CALL_HOLD" -> updateActiveCallHold(callPtr, true)
@@ -1075,6 +1124,9 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         if (call.sipCallId.isNotBlank()) {
             observedReasonsByCallId.remove(call.sipCallId)
         }
+        val activeRecResult = if (callRecorder.isRecording) callRecorder.stop() else null
+        val finalRecordingPath = activeRecResult?.path ?: call.lastRecordingPath
+        val finalRecordingDurationMs = activeRecResult?.durationMs ?: call.lastRecordingDurationMs
         releaseHardwareAudioEffects()
         resetCallAudioState()
         val payload = mutableMapOf<String, Any?>(
@@ -1086,6 +1138,12 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             "direction" to if (call.incoming) "incoming" else "outgoing",
             "had_ringing" to hadRinging,
         )
+        if (!finalRecordingPath.isNullOrBlank()) {
+            payload["recording_path"] = finalRecordingPath
+            if (finalRecordingDurationMs != null && finalRecordingDurationMs > 0L) {
+                payload["recording_duration_ms"] = finalRecordingDurationMs
+            }
+        }
         if (code != null) payload["code"] = code
         if (!reason.isNullOrBlank()) payload["reason"] = reason
         emit(payload)
@@ -1134,6 +1192,9 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
 
     private fun shutdownEngineOnly() {
         if (!engineStarted) return
+        if (callRecorder.isRecording) {
+            runCatching { callRecorder.stop() }
+        }
         regWaveGen++
         for ((_, managed) in managedAccounts) {
             runCatching { BaresipNative.nativeUaUnregister(managed.uaPtr) }
@@ -1687,6 +1748,8 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
                 "account_key" to call.accountKey,
                 "own_number" to call.ownNumber,
                 "held" to call.held,
+                "recording" to call.recording,
+                "recording_started_at" to call.recordingStartedAt,
                 "line_id" to call.lineId,
                 "transfer_source" to call.transferSource,
                 "transfer_reason" to call.transferReason,

@@ -98,6 +98,10 @@ class PhoneController extends ChangeNotifier {
         ringtonePreviewPlaying = playing;
         notifyListeners();
       }),
+      _core.recordingPlayback.listen((state) {
+        recordingPlayback = state;
+        notifyListeners();
+      }),
     ];
   }
 
@@ -126,6 +130,7 @@ class PhoneController extends ChangeNotifier {
   SoundEnvironment soundEnvironment = const SoundEnvironment();
   bool ringSilenced = false;
   bool ringtonePreviewPlaying = false;
+  RecordingPlaybackState recordingPlayback = const RecordingPlaybackState();
 
   CoreCall? _pendingDial;
   String? _outgoingAttemptId;
@@ -867,11 +872,47 @@ class PhoneController extends ChangeNotifier {
     await _activeCore.setMute(!current.muted);
   }
 
+  bool get callRecordingSupported =>
+      soundEnvironment.callRecordingSupported || demoMode;
+
   Future<void> toggleHold() async {
     final current = call;
     if (current == null || !current.isActive) return;
     unawaited(_core.triggerHaptic('action').catchError((_) {}));
     await _activeCore.setHold(!current.held);
+  }
+
+  Future<void> toggleRecording() async {
+    final current = call;
+    if (current == null || !current.isActive || !callRecordingSupported) return;
+    unawaited(_core.triggerHaptic('action').catchError((_) {}));
+    await _activeCore.setRecording(!current.recording);
+  }
+
+  Future<void> toggleRecordingPlayback(String path) async {
+    if (recordingPlayback.playing && recordingPlayback.path == path) {
+      await _core.stopRecordingPlayback();
+      return;
+    }
+    await _core.playRecording(path);
+  }
+
+  Future<void> stopRecordingPlayback() => _core.stopRecordingPlayback();
+
+  Future<bool> shareRecording(String path) => _core.shareRecording(path);
+
+  Future<void> deleteCallRecording(CallRecord target) async {
+    final path = target.recordingPath;
+    if (path == null || path.isEmpty) return;
+    await _core.deleteRecording(path);
+    final index = history.indexWhere(
+      (item) => item.id == target.id && item.recordingPath == path,
+    );
+    if (index >= 0) {
+      history[index] = history[index].copyWithoutRecording();
+      notifyListeners();
+      unawaited(historyStore?.save(history));
+    }
   }
 
   bool get hasExternalAudioDevice => availableAudioRoutes.any(
@@ -919,6 +960,7 @@ class PhoneController extends ChangeNotifier {
     if (history.isEmpty) return;
     history.clear();
     notifyListeners();
+    unawaited(_core.clearRecordings().catchError((_) {}));
     unawaited(historyStore?.save(history));
   }
 
@@ -989,6 +1031,7 @@ class PhoneController extends ChangeNotifier {
         );
       } else if (leavingIncoming) {
         unawaited(_core.stopRingtonePreview().catchError((_) {}));
+    unawaited(_core.stopRecordingPlayback().catchError((_) {}));
       }
     }
     if (previous != null &&
@@ -1071,6 +1114,8 @@ class PhoneController extends ChangeNotifier {
         riskTag: finished.riskTag,
         endReason: summary.recordReason ?? summary.noticeMessage,
         diagnostic: diagnostic,
+        recordingPath: endInfo?.recordingPath,
+        recordingDurationMs: endInfo?.recordingDurationMs,
       ),
     );
     if (history.length > 200) history.removeRange(200, history.length);
@@ -1082,6 +1127,7 @@ class PhoneController extends ChangeNotifier {
     _disposed = true;
     _finishDial();
     unawaited(_core.stopRingtonePreview().catchError((_) {}));
+    unawaited(_core.stopRecordingPlayback().catchError((_) {}));
     for (final subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }

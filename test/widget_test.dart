@@ -428,8 +428,13 @@ void main() {
         of: find.byTooltip('保持'),
         matching: find.byType(IconButton),
       );
-      // Keypad and hold keep their fixed slots before connect, disabled until active.
+      final recordBtn = find.ancestor(
+        of: find.byTooltip('录音'),
+        matching: find.byType(IconButton),
+      );
+      // Keypad, record, and hold keep their fixed slots before connect, disabled until active.
       expect(tester.widget<IconButton>(keypadBtn).onPressed, isNull);
+      expect(tester.widget<IconButton>(recordBtn).onPressed, isNull);
       expect(tester.widget<IconButton>(holdBtn).onPressed, isNull);
       expect(hangupBefore.dy, greaterThan(speakerBefore.dy + 60));
 
@@ -440,7 +445,14 @@ void main() {
       expect(tester.getCenter(find.byTooltip('免提')), speakerBefore);
       expect(tester.getCenter(find.byTooltip('挂断')), hangupBefore);
       expect(tester.widget<IconButton>(keypadBtn).onPressed, isNotNull);
+      expect(tester.widget<IconButton>(recordBtn).onPressed, isNotNull);
       expect(tester.widget<IconButton>(holdBtn).onPressed, isNotNull);
+
+      await tester.tap(find.byTooltip('录音'));
+      await tester.pump();
+      expect(controller.call?.recording, isTrue);
+      expect(find.text('录音中'), findsOneWidget);
+      expect(find.byTooltip('停止录音'), findsOneWidget);
     },
   );
 

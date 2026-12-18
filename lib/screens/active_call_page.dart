@@ -83,6 +83,8 @@ class _ActiveCallPageState extends State<ActiveCallPage> {
                           ),
                         if (call.held && active)
                           _Pill(label: '通话已保持', color: colors.tertiary),
+                        if (call.recording && active)
+                          _Pill(label: '录音中', color: colors.error),
                         if (controller.microphoneMissing)
                           _Pill(label: '麦克风未授权', color: colors.error)
                         else if (controller.systemMicrophoneMuted)
@@ -322,74 +324,107 @@ class _ActiveCallPageState extends State<ActiveCallPage> {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 360),
-                          child: Row(
+                          constraints: const BoxConstraints(maxWidth: 320),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              Expanded(
-                                child: _CallAction(
-                                  label: call.muted ? '取消静音' : '静音',
-                                  icon: call.muted ? Icons.mic_off : Icons.mic,
-                                  selected: call.muted,
-                                  onPressed: controller.toggleMute,
-                                ),
-                              ),
-                              Expanded(
-                                child: _CallAction(
-                                  label: _audioRouteButtonLabel(
-                                    controller.audioRoute,
-                                    hasExternal:
-                                        controller.hasExternalAudioDevice,
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: _CallAction(
+                                      label: call.muted ? '取消静音' : '静音',
+                                      icon: call.muted
+                                          ? Icons.mic_off
+                                          : Icons.mic,
+                                      selected: call.muted,
+                                      onPressed: controller.toggleMute,
+                                    ),
                                   ),
-                                  icon: _audioRouteButtonIcon(
-                                    controller.audioRoute,
-                                    hasExternal:
-                                        controller.hasExternalAudioDevice,
+                                  Expanded(
+                                    child: _CallAction(
+                                      label: _dtmfOpen ? '收起' : '按键',
+                                      icon: Icons.dialpad,
+                                      selected: active && _dtmfOpen,
+                                      onPressed: active
+                                          ? () => setState(
+                                              () => _dtmfOpen = !_dtmfOpen,
+                                            )
+                                          : null,
+                                    ),
                                   ),
-                                  selected:
-                                      controller.audioRoute !=
-                                      AudioRoute.earpiece,
-                                  onPressed: () {
-                                    if (!controller.hasExternalAudioDevice) {
-                                      unawaited(controller.toggleSpeaker());
-                                    } else {
-                                      unawaited(
-                                        _showAudioRouteSheet(
-                                          context,
-                                          controller,
-                                        ),
-                                      );
-                                    }
-                                  },
-                                ),
+                                  Expanded(
+                                    child: _CallAction(
+                                      label: _audioRouteButtonLabel(
+                                        controller.audioRoute,
+                                        hasExternal:
+                                            controller.hasExternalAudioDevice,
+                                      ),
+                                      icon: _audioRouteButtonIcon(
+                                        controller.audioRoute,
+                                        hasExternal:
+                                            controller.hasExternalAudioDevice,
+                                      ),
+                                      selected:
+                                          controller.audioRoute !=
+                                          AudioRoute.earpiece,
+                                      onPressed: () {
+                                        if (!controller
+                                            .hasExternalAudioDevice) {
+                                          unawaited(controller.toggleSpeaker());
+                                        } else {
+                                          unawaited(
+                                            _showAudioRouteSheet(
+                                              context,
+                                              controller,
+                                            ),
+                                          );
+                                        }
+                                      },
+                                    ),
+                                  ),
+                                ],
                               ),
-                              Expanded(
-                                child: _CallAction(
-                                  label: _dtmfOpen ? '收起' : '按键',
-                                  icon: Icons.dialpad,
-                                  selected: active && _dtmfOpen,
-                                  onPressed: active
-                                      ? () => setState(
-                                          () => _dtmfOpen = !_dtmfOpen,
-                                        )
-                                      : null,
-                                ),
-                              ),
-                              Expanded(
-                                child: _CallAction(
-                                  label: call.held ? '恢复' : '保持',
-                                  icon: call.held
-                                      ? Icons.play_arrow
-                                      : Icons.pause,
-                                  selected: active && call.held,
-                                  onPressed: active
-                                      ? controller.toggleHold
-                                      : null,
-                                ),
+                              const SizedBox(height: 14),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Expanded(
+                                    child: _CallAction(
+                                      label: call.recording ? '停止录音' : '录音',
+                                      icon: call.recording
+                                          ? Icons.stop_circle_outlined
+                                          : Icons.fiber_manual_record,
+                                      color: call.recording
+                                          ? colors.error
+                                          : null,
+                                      selected: active && call.recording,
+                                      onPressed:
+                                          active &&
+                                              controller.callRecordingSupported
+                                          ? () => unawaited(
+                                              controller.toggleRecording(),
+                                            )
+                                          : null,
+                                    ),
+                                  ),
+                                  Expanded(
+                                    child: _CallAction(
+                                      label: call.held ? '恢复' : '保持',
+                                      icon: call.held
+                                          ? Icons.play_arrow
+                                          : Icons.pause,
+                                      selected: active && call.held,
+                                      onPressed: active
+                                          ? controller.toggleHold
+                                          : null,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ],
                           ),
                         ),
-                        const SizedBox(height: 28),
+                        const SizedBox(height: 24),
                         _CallAction(
                           label: '挂断',
                           icon: Icons.call_end,

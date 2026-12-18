@@ -86,6 +86,7 @@ class SoundEnvironment {
     this.systemRingVolumePct = 100,
     this.hasVibrator = true,
     this.aiNoiseSuppressionSupported = false,
+    this.callRecordingSupported = false,
   });
 
   final bool supported;
@@ -94,6 +95,7 @@ class SoundEnvironment {
   final int systemRingVolumePct;
   final bool hasVibrator;
   final bool aiNoiseSuppressionSupported;
+  final bool callRecordingSupported;
 
   bool get isSystemMuted =>
       supported &&
@@ -111,6 +113,7 @@ class SoundEnvironment {
       hasVibrator: map['has_vibrator'] != false,
       aiNoiseSuppressionSupported:
           map['ai_noise_suppression_supported'] == true,
+      callRecordingSupported: map['call_recording_supported'] == true,
     );
   }
 }
@@ -133,6 +136,7 @@ class PhoneSoundSettings {
     this.dialpadToneEnabled = true,
     this.callStateVibrate = true,
     this.aiNoiseSuppression = true,
+    this.autoRecordCalls = false,
   });
 
   final RingtoneMode ringtoneMode;
@@ -151,6 +155,7 @@ class PhoneSoundSettings {
   final bool dialpadToneEnabled;
   final bool callStateVibrate;
   final bool aiNoiseSuppression;
+  final bool autoRecordCalls;
 
   bool get hasCustomFile => customFilePath.trim().isNotEmpty;
   bool get hasSystemUri => ringtoneUri.trim().isNotEmpty;
@@ -184,6 +189,7 @@ class PhoneSoundSettings {
     bool? dialpadToneEnabled,
     bool? callStateVibrate,
     bool? aiNoiseSuppression,
+    bool? autoRecordCalls,
   }) {
     return PhoneSoundSettings(
       ringtoneMode: ringtoneMode ?? this.ringtoneMode,
@@ -204,6 +210,7 @@ class PhoneSoundSettings {
       dialpadToneEnabled: dialpadToneEnabled ?? this.dialpadToneEnabled,
       callStateVibrate: callStateVibrate ?? this.callStateVibrate,
       aiNoiseSuppression: aiNoiseSuppression ?? this.aiNoiseSuppression,
+      autoRecordCalls: autoRecordCalls ?? this.autoRecordCalls,
     );
   }
 
@@ -224,6 +231,7 @@ class PhoneSoundSettings {
         'dialpad_tone_enabled': dialpadToneEnabled,
         'call_state_vibrate': callStateVibrate,
         'ai_noise_suppression': aiNoiseSuppression,
+        'auto_record_calls': autoRecordCalls,
       };
 
   factory PhoneSoundSettings.fromMap(Map<Object?, Object?> map) {
@@ -249,6 +257,7 @@ class PhoneSoundSettings {
       dialpadToneEnabled: map['dialpad_tone_enabled'] != false,
       callStateVibrate: map['call_state_vibrate'] != false,
       aiNoiseSuppression: map['ai_noise_suppression'] != false,
+      autoRecordCalls: map['auto_record_calls'] == true,
     );
   }
 }

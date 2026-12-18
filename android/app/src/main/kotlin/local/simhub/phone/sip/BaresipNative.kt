@@ -86,4 +86,11 @@ internal object BaresipNative {
     external fun nativeSetHold(callPtr: Long, hold: Boolean): Int
     external fun nativeSendDtmf(callPtr: Long, digit: Char): Int
     external fun nativeSetNoiseSuppression(enabled: Boolean)
+    external fun nativeStartRecording(): Int
+    external fun nativeStopRecording()
+    external fun nativeDrainRecordingStereo(
+        outStereo: ShortArray,
+        targetSampleRate: Int,
+        flush: Boolean,
+    ): Int
 }

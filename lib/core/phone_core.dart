@@ -339,6 +339,8 @@ class CoreCall {
     this.accountKey = '',
     this.ownNumber = '',
     this.held = false,
+    this.recording = false,
+    this.recordingStartedAt,
     this.lineId,
     this.transferSource,
     this.transferReason,
@@ -359,6 +361,8 @@ class CoreCall {
   final String accountKey;
   final String ownNumber;
   final bool held;
+  final bool recording;
+  final DateTime? recordingStartedAt;
   final String? lineId;
   final String? transferSource;
   final String? transferReason;
@@ -382,6 +386,9 @@ class CoreCall {
     String? accountKey,
     String? ownNumber,
     bool? held,
+    bool? recording,
+    DateTime? recordingStartedAt,
+    bool clearRecordingStartedAt = false,
     String? lineId,
     String? transferSource,
     String? transferReason,
@@ -402,6 +409,10 @@ class CoreCall {
       accountKey: accountKey ?? this.accountKey,
       ownNumber: ownNumber ?? this.ownNumber,
       held: held ?? this.held,
+      recording: recording ?? this.recording,
+      recordingStartedAt: clearRecordingStartedAt
+          ? null
+          : (recordingStartedAt ?? this.recordingStartedAt),
       lineId: lineId ?? this.lineId,
       transferSource: transferSource ?? this.transferSource,
       transferReason: transferReason ?? this.transferReason,
@@ -424,6 +435,9 @@ class CoreCall {
         'account_key': accountKey,
         'own_number': ownNumber,
         'held': held,
+        'recording': recording,
+        if (recordingStartedAt != null)
+          'recording_started_at': recordingStartedAt!.toIso8601String(),
         if (lineId != null && lineId!.isNotEmpty) 'line_id': lineId,
         if (transferSource != null && transferSource!.isNotEmpty)
           'transfer_source': transferSource,
@@ -461,6 +475,9 @@ class CoreCall {
       accountKey: '${map['account_key'] ?? ''}',
       ownNumber: '${map['own_number'] ?? ''}',
       held: map['held'] == true,
+      recording: map['recording'] == true,
+      recordingStartedAt:
+          DateTime.tryParse('${map['recording_started_at'] ?? ''}')?.toLocal(),
       lineId: _optString(map['line_id']),
       transferSource: _optString(map['transfer_source']),
       transferReason: _optString(map['transfer_reason']),
@@ -484,6 +501,8 @@ class CallEndInfo {
     this.reason,
     this.sipReasons = const [],
     this.localHangup = false,
+    this.recordingPath,
+    this.recordingDurationMs,
   });
 
   final String? failureCode;
@@ -492,6 +511,22 @@ class CallEndInfo {
   final String? reason;
   final List<String> sipReasons;
   final bool localHangup;
+  final String? recordingPath;
+  final int? recordingDurationMs;
+}
+
+class RecordingPlaybackState {
+  const RecordingPlaybackState({
+    this.path,
+    this.playing = false,
+    this.positionMs = 0,
+    this.durationMs = 0,
+  });
+
+  final String? path;
+  final bool playing;
+  final int positionMs;
+  final int durationMs;
 }
 
 class BackgroundReadiness {
@@ -580,6 +615,7 @@ abstract class PhoneCore {
   Stream<String> get batchQrScans => const Stream.empty();
   Stream<bool> get ringSilenced => const Stream.empty();
   Stream<bool> get ringtonePreviewPlaying => const Stream.empty();
+  Stream<RecordingPlaybackState> get recordingPlayback => const Stream.empty();
 
   Future<void> initialize(SipConfig config);
   Future<void> register();
@@ -610,6 +646,12 @@ abstract class PhoneCore {
   Future<void> hangup(String callId);
   Future<void> setMute(bool muted);
   Future<void> setHold(bool held);
+  Future<bool> setRecording(bool enabled) async => false;
+  Future<bool> playRecording(String path) async => false;
+  Future<void> stopRecordingPlayback() async {}
+  Future<bool> shareRecording(String path) async => false;
+  Future<bool> deleteRecording(String path) async => false;
+  Future<void> clearRecordings() async {}
   Future<void> setAudioRoute(AudioRoute route, {int? deviceId});
   Future<List<AudioRouteDevice>> getAvailableAudioRoutes() async => const [
         AudioRouteDevice(route: AudioRoute.earpiece, label: '听筒'),

@@ -472,6 +472,34 @@ class FakePhoneCore implements PhoneCore {
   }
 
   @override
+  Future<bool> setRecording(bool enabled) async {
+    final call = _call;
+    if (call == null || !call.isActive) return false;
+    _call = call.copyWith(
+      recording: enabled,
+      recordingStartedAt: enabled ? DateTime.now() : null,
+      clearRecordingStartedAt: !enabled,
+    );
+    _calls.add(_call);
+    return true;
+  }
+
+  @override
+  Future<bool> playRecording(String path) async => true;
+
+  @override
+  Future<void> stopRecordingPlayback() async {}
+
+  @override
+  Future<bool> shareRecording(String path) async => true;
+
+  @override
+  Future<bool> deleteRecording(String path) async => true;
+
+  @override
+  Future<void> clearRecordings() async {}
+
+  @override
   Future<List<AudioRouteDevice>> getAvailableAudioRoutes() async =>
       List.unmodifiable(_availableRoutes);
 
@@ -507,6 +535,9 @@ class FakePhoneCore implements PhoneCore {
 
   @override
   Stream<bool> get ringtonePreviewPlaying => _ringtonePreviewPlaying.stream;
+
+  @override
+  Stream<RecordingPlaybackState> get recordingPlayback => const Stream.empty();
 
   void emitBatchQrScan(String raw) {
     if (!_disposed && raw.trim().isNotEmpty) {

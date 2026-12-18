@@ -45,6 +45,8 @@ class NativePhoneCore implements PhoneCore {
   final _batchQrScans = StreamController<String>.broadcast();
   final _ringSilenced = StreamController<bool>.broadcast();
   final _ringtonePreviewPlaying = StreamController<bool>.broadcast();
+  final _recordingPlayback =
+      StreamController<RecordingPlaybackState>.broadcast();
   StreamSubscription<dynamic>? _eventsSub;
 
   @override
@@ -74,6 +76,10 @@ class NativePhoneCore implements PhoneCore {
 
   @override
   Stream<bool> get ringtonePreviewPlaying => _ringtonePreviewPlaying.stream;
+
+  @override
+  Stream<RecordingPlaybackState> get recordingPlayback =>
+      _recordingPlayback.stream;
 
   void _ensureListening() {
     _eventsSub ??= _events.receiveBroadcastStream().listen(
@@ -192,6 +198,30 @@ class NativePhoneCore implements PhoneCore {
 
   @override
   Future<void> setHold(bool held) => _invoke<void>('setHold', {'held': held});
+
+  @override
+  Future<bool> setRecording(bool enabled) async =>
+      (await _invoke<bool>('setRecording', {'enabled': enabled})) == true;
+
+  @override
+  Future<bool> playRecording(String path) async {
+    _ensureListening();
+    return (await _invoke<bool>('playRecording', {'path': path})) == true;
+  }
+
+  @override
+  Future<void> stopRecordingPlayback() => _invokeQuiet('stopRecordingPlayback');
+
+  @override
+  Future<bool> shareRecording(String path) async =>
+      (await _invoke<bool>('shareRecording', {'path': path})) == true;
+
+  @override
+  Future<bool> deleteRecording(String path) async =>
+      (await _invoke<bool>('deleteRecording', {'path': path})) == true;
+
+  @override
+  Future<void> clearRecordings() => _invokeQuiet('clearRecordings');
 
   @override
   Future<void> setAudioRoute(AudioRoute route, {int? deviceId}) =>
@@ -436,12 +466,19 @@ class NativePhoneCore implements PhoneCore {
           final sipReasons = rawReasons is List
               ? [for (final item in rawReasons) '$item']
               : const <String>[];
+          final rawRecDur = event['recording_duration_ms'];
+          final recDurMs =
+              rawRecDur is num ? rawRecDur.toInt() : null;
+          final rawRecPath = event['recording_path']?.toString().trim();
           _callEnded.add(
             CallEndInfo(
               code: code,
               reason: event['reason']?.toString(),
               sipReasons: sipReasons,
               localHangup: event['local_hangup'] == true,
+              recordingPath:
+                  (rawRecPath != null && rawRecPath.isNotEmpty) ? rawRecPath : null,
+              recordingDurationMs: recDurMs,
             ),
           );
           _calls.add(null);
@@ -464,6 +501,22 @@ class NativePhoneCore implements PhoneCore {
         _ringSilenced.add(event['silenced'] == true);
       case 'ringtonePreview':
         _ringtonePreviewPlaying.add(event['playing'] == true);
+      case 'recordingPlayback':
+        final rawPath = event['path']?.toString().trim();
+        final pos = event['position_ms'] is num
+            ? (event['position_ms'] as num).toInt()
+            : 0;
+        final dur = event['duration_ms'] is num
+            ? (event['duration_ms'] as num).toInt()
+            : 0;
+        _recordingPlayback.add(
+          RecordingPlaybackState(
+            path: (rawPath != null && rawPath.isNotEmpty) ? rawPath : null,
+            playing: event['playing'] == true,
+            positionMs: pos,
+            durationMs: dur,
+          ),
+        );
     }
   }
 
@@ -479,5 +532,6 @@ class NativePhoneCore implements PhoneCore {
     await _batchQrScans.close();
     await _ringSilenced.close();
     await _ringtonePreviewPlaying.close();
+    await _recordingPlayback.close();
   }
 }
