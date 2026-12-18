@@ -60,6 +60,10 @@ class PhoneCallService : Service() {
         private const val ACTION_ANSWER = "local.simhub.phone.ANSWER"
         private const val ACTION_HANGUP = "local.simhub.phone.HANGUP"
         private const val EXTRA_CALL_ID = "call_id"
+        private const val PROXIMITY_LOCK_TIMEOUT_MS = 2 * 60 * 60 * 1000L
+
+        @Volatile
+        private var activeInstance: PhoneCallService? = null
         private const val EXTRA_EXTENSION = "extension"
         private const val EXTRA_PEER = "peer"
         private const val EXTRA_OWN_NUMBER = "own_number"
@@ -141,6 +145,10 @@ class PhoneCallService : Service() {
         fun onCoreEvent(event: Map<String, Any?>) {
             val context = PhoneRuntime.context ?: return
             when (event["type"]) {
+                "audioRoute" -> {
+                    val route = AudioRouteHelper.normalizeRoute(event["route"]?.toString())
+                    activeInstance?.onAudioRouteUpdated(route)
+                }
                 "registration" -> {
                     if (event["state"] == "registered") ready(context)
                 }
@@ -383,6 +391,8 @@ class PhoneCallService : Service() {
     private var focusRequest: AudioFocusRequest? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var ringWakeLock: PowerManager.WakeLock? = null
+    private var proximityWakeLock: PowerManager.WakeLock? = null
+    private var currentCallAudioRoute: String = AudioRouteHelper.ROUTE_EARPIECE
     private var wifiLock: WifiManager.WifiLock? = null
     private var connectivityManager: ConnectivityManager? = null
     private var lastNetworkHandle: Long? = null
@@ -403,7 +413,9 @@ class PhoneCallService : Service() {
 
     private val screenOnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_ON && hasEnabledAccounts()) {
+            // Skip forced re-REGISTER while a call is active (e.g. proximity wake-up
+            // when pulling the phone away from the ear).
+            if (intent?.action == Intent.ACTION_SCREEN_ON && audioManager == null && hasEnabledAccounts()) {
                 Log.i(TAG, "screen on, refreshing SIP transport & registration")
                 PhoneRuntime.core?.keepAliveOrRefresh(forceRegister = true)
             }
@@ -436,6 +448,7 @@ class PhoneCallService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         PhoneRuntime.context = applicationContext
         manager = getSystemService(NotificationManager::class.java)
         SimHubConnectionService.ensureRegistered(applicationContext)
@@ -594,6 +607,10 @@ class PhoneCallService : Service() {
         DialpadFeedbackHelper.release()
         stopRingWakeLock()
         stopCallAudio()
+        releaseProximityWakeLock(waitForNoProximity = false)
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         PhoneRuntime.core?.dispose()
         PhoneRuntime.core = null
         manager.cancel(NOTIFICATION_READY)
@@ -665,8 +682,10 @@ class PhoneCallService : Service() {
             ?: AudioRouteHelper.preferredInitialRoute(applicationContext)
         AudioRouteHelper.applyRoute(applicationContext, desiredRoute)
         PhoneRuntime.telecomConnection?.setCallAudioRoute(desiredRoute)
+        val actualRoute = AudioRouteHelper.currentRoute(applicationContext)
+        currentCallAudioRoute = actualRoute
         core?.emitAudioRoutes(AudioRouteHelper.listAvailableRoutes(applicationContext))
-        core?.syncHardwareAudioRoute(AudioRouteHelper.currentRoute(applicationContext))
+        core?.syncHardwareAudioRoute(actualRoute)
         registerAudioCallbacks(audio)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
@@ -698,9 +717,12 @@ class PhoneCallService : Service() {
             setReferenceCounted(false)
             acquire()
         }
+        updateProximityWakeLock()
     }
 
     private fun stopCallAudio() {
+        releaseProximityWakeLock(waitForNoProximity = true)
+        currentCallAudioRoute = AudioRouteHelper.ROUTE_EARPIECE
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         wifiLock?.let { if (it.isHeld) it.release() }
@@ -760,9 +782,67 @@ class PhoneCallService : Service() {
     }
 
     private fun refreshAudioRoutesSnapshot() {
+        val actualRoute = AudioRouteHelper.currentRoute(applicationContext)
+        currentCallAudioRoute = actualRoute
+        updateProximityWakeLock()
         val core = PhoneRuntime.core ?: return
         core.emitAudioRoutes(AudioRouteHelper.listAvailableRoutes(applicationContext))
-        core.syncHardwareAudioRoute(AudioRouteHelper.currentRoute(applicationContext))
+        core.syncHardwareAudioRoute(actualRoute)
+    }
+
+    private fun onAudioRouteUpdated(route: String) {
+        mainHandler.post {
+            currentCallAudioRoute = AudioRouteHelper.normalizeRoute(route)
+            updateProximityWakeLock()
+        }
+    }
+
+    private fun updateProximityWakeLock() {
+        val shouldHold = audioManager != null && currentCallAudioRoute == AudioRouteHelper.ROUTE_EARPIECE
+        if (shouldHold) {
+            acquireProximityWakeLock()
+        } else {
+            releaseProximityWakeLock(waitForNoProximity = true)
+        }
+    }
+
+    private fun acquireProximityWakeLock() {
+        if (proximityWakeLock?.isHeld == true) return
+        val power = getSystemService(PowerManager::class.java) ?: return
+        if (!power.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) {
+            return
+        }
+        proximityWakeLock = runCatching {
+            power.newWakeLock(
+                PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
+                "SimHubPhone:proximity",
+            ).apply {
+                setReferenceCounted(false)
+                acquire(PROXIMITY_LOCK_TIMEOUT_MS)
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "acquireProximityWakeLock failed: ${err.message}")
+        }.getOrNull()
+        if (proximityWakeLock?.isHeld == true) {
+            Log.i(TAG, "proximity screen-off lock acquired (route=$currentCallAudioRoute)")
+        }
+    }
+
+    private fun releaseProximityWakeLock(waitForNoProximity: Boolean) {
+        val wl = proximityWakeLock ?: return
+        proximityWakeLock = null
+        runCatching {
+            if (wl.isHeld) {
+                if (waitForNoProximity) {
+                    wl.release(PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY)
+                } else {
+                    wl.release()
+                }
+                Log.i(TAG, "proximity screen-off lock released (waitForNoProximity=$waitForNoProximity)")
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "releaseProximityWakeLock failed: ${err.message}")
+        }
     }
 
     private fun acquireRingWakeLock() {
