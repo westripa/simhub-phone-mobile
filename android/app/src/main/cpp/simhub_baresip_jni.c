@@ -1,5 +1,6 @@
 #include <android/log.h>
 #include <ctype.h>
+#include <errno.h>
 #include <jni.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -863,41 +864,6 @@ Java_local_simhub_phone_sip_BaresipNative_nativeUaDestroy(
 }
 
 JNIEXPORT jint JNICALL
-Java_local_simhub_phone_sip_BaresipNative_nativeUaSetCustomHeader(
-    JNIEnv *env,
-    jobject thiz,
-    jlong uaPtr,
-    jstring jName,
-    jstring jValue
-) {
-    (void)thiz;
-    if (!atomic_load(&g_running) || uaPtr == 0 || !jName) return -1;
-    const char *name_s = (*env)->GetStringUTFChars(env, jName, NULL);
-    const char *val_s = jValue ? (*env)->GetStringUTFChars(env, jValue, NULL) : NULL;
-
-    struct pl name_pl;
-    pl_set_str(&name_pl, name_s ? name_s : "");
-
-    int err = -1;
-    re_thread_enter();
-    struct ua *ua = atomic_load(&g_running) ? find_live_ua(uaPtr) : NULL;
-    if (ua != NULL) {
-        ua_rm_custom_hdr(ua, &name_pl);
-        err = 0;
-        if (val_s && val_s[0] != '\0') {
-            struct pl val_pl;
-            pl_set_str(&val_pl, val_s);
-            err = ua_add_custom_hdr(ua, &name_pl, &val_pl);
-        }
-    }
-    re_thread_leave();
-
-    if (name_s) (*env)->ReleaseStringUTFChars(env, jName, name_s);
-    if (val_s) (*env)->ReleaseStringUTFChars(env, jValue, val_s);
-    return err;
-}
-
-JNIEXPORT jint JNICALL
 Java_local_simhub_phone_sip_BaresipNative_nativeUaSendOptions(
     JNIEnv *env,
     jobject thiz,
@@ -940,33 +906,47 @@ Java_local_simhub_phone_sip_BaresipNative_nativeResetTransports(
     return err;
 }
 
-JNIEXPORT jlong JNICALL
-Java_local_simhub_phone_sip_BaresipNative_nativeDial(
-    JNIEnv *env,
-    jobject thiz,
-    jlong uaPtr,
-    jstring jTargetUri
+/* ua_connect copies the headers to the new call. Hold the libre lock
+ * through removal so neither another INVITE nor a REGISTER inherits them. */
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeDialWithCaller(
+    JNIEnv *env, jobject thiz, jlong uaPtr, jstring target, jstring caller,
+    jlongArray result
 ) {
     (void)thiz;
-    if (!atomic_load(&g_running) || uaPtr == 0 || !jTargetUri) return 0;
-    const char *uri_s = (*env)->GetStringUTFChars(env, jTargetUri, NULL);
-    if (!uri_s) return 0;
+    if (!uaPtr || !target || !caller || !result || (*env)->GetArrayLength(env, result) != 1)
+        return EINVAL;
+    if (!atomic_load(&g_running)) return ENOTCONN;
+    const char *uri = (*env)->GetStringUTFChars(env, target, NULL);
+    if (!uri) return ENOMEM;
+    const char *from = (*env)->GetStringUTFChars(env, caller, NULL);
+    if (!from) {
+        (*env)->ReleaseStringUTFChars(env, target, uri);
+        return ENOMEM;
+    }
 
+    int err = ENOTCONN;
     struct call *call = NULL;
-    int err = -1;
+    struct pl name = PL("X-SimHub-From-Number");
     re_thread_enter();
     struct ua *ua = atomic_load(&g_running) ? find_live_ua(uaPtr) : NULL;
-    if (ua != NULL) {
-        err = ua_connect(ua, &call, NULL, uri_s, VIDMODE_OFF);
+    if (ua) {
+        err = ua_rm_custom_hdr(ua, &name);
+        if (!err && *from) {
+            struct pl value;
+            pl_set_str(&value, from);
+            err = ua_add_custom_hdr(ua, &name, &value);
+        }
+        if (!err) err = ua_connect(ua, &call, NULL, uri, VIDMODE_OFF);
+        if (*from) ua_rm_custom_hdr(ua, &name);
     }
     re_thread_leave();
-
-    (*env)->ReleaseStringUTFChars(env, jTargetUri, uri_s);
-    if (err != 0 || !call) {
-        LOGE("ua_connect failed: %d", err);
-        return 0;
-    }
-    return (jlong)(uintptr_t)call;
+    (*env)->ReleaseStringUTFChars(env, caller, from);
+    (*env)->ReleaseStringUTFChars(env, target, uri);
+    if (err || !call) return err ? err : EIO;
+    jlong ptr = (jlong)(uintptr_t)call;
+    (*env)->SetLongArrayRegion(env, result, 0, 1, &ptr);
+    return 0;
 }
 
 JNIEXPORT jint JNICALL

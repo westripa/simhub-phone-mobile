@@ -425,36 +425,21 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     }
 
     override fun dial(number: String, accountKey: String?) {
-        if (!engineStarted) error("SIP 引擎尚未就绪")
-        synchronized(callLock) {
-            if (activeCall != null) error("当前已有通话正在进行")
-        }
-        val (cfg, targetAccount) = selectDialAccount(accountKey)
-            ?: error("没有可用的已注册 SIP 号码")
+        if (!engineStarted) throw DialFailure("CORE_UNAVAILABLE")
+        val (cfg, targetAccount) = selectDialAccount(accountKey) ?: throw DialFailure("NO_ACCOUNT")
+        local.simhub.phone.mobile.DeviceAccess.blocked(cfg.accountKey)?.let { throw DialFailure(it) }
         val cleanTarget = number.trim()
+        if (cleanTarget.isEmpty() || cleanTarget.any { it.isISOControl() }) {
+            throw DialFailure("INVALID_DESTINATION")
+        }
         val destination = if (cleanTarget.startsWith("sip:", ignoreCase = true) ||
             cleanTarget.startsWith("sips:", ignoreCase = true)
-        ) {
-            cleanTarget
-        } else {
-            "sip:$cleanTarget@${cfg.domain}"
-        }
-        Log.i(TAG, "dial target=${maskId(cleanTarget)} from=${maskId(cfg.displayNumber)}")
-        syncInitialCallAudioState()
+        ) cleanTarget else "sip:$cleanTarget@${cfg.domain}"
 
-        val fromHeaderVal = if (cfg.multiplex && cfg.phoneNumber.isNotBlank()) {
-            cfg.phoneNumber.trim()
-        } else {
-            ""
+        val caller = if (cfg.multiplex) cfg.phoneNumber.trim() else ""
+        if (cfg.multiplex && (caller.isEmpty() || caller.any { it.isISOControl() })) {
+            throw DialFailure("OUTBOUND_NUMBER_REQUIRED")
         }
-        runCatching {
-            BaresipNative.nativeUaSetCustomHeader(
-                targetAccount.uaPtr,
-                "X-SimHub-From-Number",
-                fromHeaderVal,
-            )
-        }
-
         val call = ActiveBaresipCall(
             uaPtr = targetAccount.uaPtr,
             callPtr = 0L,
@@ -464,36 +449,36 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             peer = cleanTarget
             ownNumber = cfg.displayNumber
             lineLabel = cfg.label.ifBlank { cfg.displayNumber }
-            phase = "dialing"
         }
         synchronized(callLock) {
-            if (activeCall != null) error("当前已有通话正在进行")
+            if (activeCall != null) throw DialFailure("CALL_BUSY")
             activeCall = call
         }
 
-        val callPtr = BaresipNative.nativeDial(targetAccount.uaPtr, destination)
-        if (callPtr == 0L) {
-            synchronized(callLock) {
-                call.disconnected = true
-                if (activeCall?.callUid == call.callUid) activeCall = null
+        val result = LongArray(1)
+        try {
+            syncInitialCallAudioState()
+            val status = BaresipNative.nativeDialWithCaller(call.uaPtr, destination, caller, result)
+            if (status != 0 || result[0] == 0L) {
+                throw DialFailure("BARESIP_ERROR", status.takeIf { it in 1..65535 })
             }
+        } catch (error: Exception) {
+            synchronized(callLock) {
+                // A synchronous CALL_CLOSED already delivered the actual SIP rejection.
+                if (call.disconnected) return
+                call.disconnected = true
+                if (activeCall === call) activeCall = null
+            }
+            releaseHardwareAudioEffects()
             resetCallAudioState()
-            emit(
-                mapOf(
-                    "type" to "call",
-                    "call" to null,
-                    "reason" to "发起呼叫失败",
-                    "local_hangup" to false,
-                ),
-            )
-            error("发起呼叫失败")
+            // OutgoingDial owns the method reply and single failed history record.
+            throw error
         }
-
-        val snapshot = synchronized(callLock) {
-            call.callPtr = callPtr
-            if (!call.disconnected && activeCall?.callUid == call.callUid) callEvent(call) else null
+        synchronized(callLock) {
+            if (call.disconnected || activeCall !== call) return
+            call.callPtr = result[0]
+            if (call.phase == "dialing") emit(callEvent(call))
         }
-        if (snapshot != null) emit(snapshot)
     }
 
     override fun answer(callId: String) {
@@ -745,7 +730,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
 
         synchronized(callLock) {
             val cur = activeCall
-            if (cur != null && !cur.disconnected && (cur.sipCallId == cid || cur.sipCallId.isBlank())) {
+            if (cur != null && !cur.disconnected && cur.sipCallId == cid) {
                 for (reason in parsed) {
                     if (!cur.sipReasons.contains(reason)) {
                         cur.sipReasons.add(reason)
@@ -779,10 +764,10 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         Log.i(TAG, "call event=$eventType code=$scode")
         when (eventType) {
             "CALL_INCOMING" -> handleIncomingCallCreated(uaPtr, callPtr, sipCallId, peerUri)
-            "CALL_OUTGOING" -> updateActiveCallPhase(callPtr, sipCallId, "dialing", peerUri)
-            "CALL_RINGING", "CALL_PROGRESS" -> updateActiveCallPhase(callPtr, sipCallId, "ringing", peerUri)
+            "CALL_OUTGOING" -> updateActiveCallPhase(uaPtr, callPtr, sipCallId, "dialing", peerUri)
+            "CALL_RINGING", "CALL_PROGRESS" -> updateActiveCallPhase(uaPtr, callPtr, sipCallId, "ringing", peerUri)
             "CALL_ESTABLISHED" -> {
-                updateActiveCallPhase(callPtr, sipCallId, "active", peerUri)
+                updateActiveCallPhase(uaPtr, callPtr, sipCallId, "active", peerUri)
                 if (muted && callPtr != 0L) {
                     runCatching { BaresipNative.nativeSetMute(callPtr, true) }
                 }
@@ -796,7 +781,9 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
                 val extraReasons = extractClosedEventReasons(sipCallId, text)
                 val call = synchronized(callLock) {
                     val cur = activeCall
-                    if (cur != null && (cur.callPtr == callPtr || (sipCallId.isNotBlank() && cur.sipCallId == sipCallId))) {
+                    if (cur != null && cur.uaPtr == uaPtr && callPtr != 0L && cur.callPtr == callPtr &&
+                        (cur.sipCallId.isBlank() || sipCallId.isBlank() || cur.sipCallId == sipCallId)
+                    ) {
                         for (reason in extraReasons) {
                             if (!cur.sipReasons.contains(reason)) {
                                 cur.sipReasons.add(reason)
@@ -808,7 +795,8 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
                     }
                 }
                 if (call != null) {
-                    val parsedCode = scode.takeIf { it > 0 } ?: parseLeadingSipCode(text).takeIf { it > 0 }
+                    val parsedCode = scode.takeIf { it in 200..699 }
+                        ?: parseLeadingSipCode(text).takeIf { it in 200..699 }
                     forceClearCall(call, code = parsedCode, reason = text.trim().ifBlank { null })
                 }
                 if (sipCallId.isNotBlank()) {
@@ -947,6 +935,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     }
 
     private fun updateActiveCallPhase(
+        uaPtr: Long,
         callPtr: Long,
         sipCallId: String,
         nextPhase: String,
@@ -954,8 +943,11 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     ) {
         val snapshot = synchronized(callLock) {
             val cur = activeCall ?: return@synchronized null
-            if (cur.disconnected) return@synchronized null
+            if (cur.disconnected || cur.uaPtr != uaPtr || callPtr == 0L) return@synchronized null
             if (cur.callPtr != 0L && cur.callPtr != callPtr) return@synchronized null
+            if (cur.sipCallId.isNotBlank() && sipCallId.isNotBlank() && cur.sipCallId != sipCallId) {
+                return@synchronized null
+            }
             cur.callPtr = callPtr
             if (sipCallId.isNotBlank()) {
                 cur.sipCallId = sipCallId
@@ -967,14 +959,15 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
                     }
                 }
             }
+            // ua_connect emits CALL_OUTGOING before send_invite can fail.
+            // Bind the identifiers now, but announce dialing only after native success.
+            if (nextPhase == "dialing") return@synchronized null
             cur.phase = nextPhase
             val parsedPeer = parsePeer(peerUri, "")
             if (cur.incoming) {
                 if (cur.peer.isBlank() && parsedPeer.isNotBlank() && parsedPeer != "gateway") {
                     cur.peer = parsedPeer
                 }
-            } else if (parsedPeer.isNotBlank()) {
-                cur.peer = parsedPeer
             }
             if (nextPhase == "active" && cur.answeredAt == null) {
                 cur.answeredAt = Instant.now().toString()
@@ -1326,7 +1319,9 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             return acc to managed
         }
         if (!accountKey.isNullOrBlank()) {
-            resolveRegistered(storedOrder.firstOrNull { it.accountKey == accountKey })?.let { return it }
+            // Registration can change between tapping Dial and the Telecom callback.
+            // Never substitute the default or another registered caller.
+            return resolveRegistered(storedOrder.firstOrNull { it.accountKey == accountKey })
         }
         resolveRegistered(storedOrder.firstOrNull { it.isDefault })?.let { return it }
         for (acc in storedOrder) {

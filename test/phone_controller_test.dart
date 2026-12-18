@@ -86,6 +86,24 @@ void main() {
     expect(phone.history.single.peer, '+1234');
   });
 
+  test('Baresip setup failure keeps the selected target and only a numeric diagnostic', () async {
+    final core = _PendingDialCore();
+    final phone = PhoneController(core: core, history: []);
+    addTearDown(phone.dispose);
+    await phone.start();
+    phone.setNumber('+1234');
+    final dialing = phone.dial();
+    core.accepted.completeError(const PhoneCoreException(
+      'BARESIP_ERROR', 'private detail', nativeStatus: 101,
+    ));
+    await expectLater(dialing, throwsA(isA<PhoneCoreException>()));
+    expect(phone.callNotice?.message, contains('网络'));
+    expect(phone.callNotice?.message, isNot(contains('private detail')));
+    expect(phone.history.single.diagnostic, matches(r'^Baresip 101 · [a-f0-9]{16}$'));
+    expect(phone.number, '+1234');
+    expect(phone.canDial, isTrue);
+  });
+
   test('dial feedback: Telecom refusal preserves the target and records one safe failure', () async {
     final core = _PendingDialCore();
     final store = _MemoryHistoryStore();

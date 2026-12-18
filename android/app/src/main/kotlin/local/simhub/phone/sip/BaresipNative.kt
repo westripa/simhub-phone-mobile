@@ -68,11 +68,12 @@ internal object BaresipNative {
     external fun nativeUaRegister(uaPtr: Long): Int
     external fun nativeUaUnregister(uaPtr: Long)
     external fun nativeUaDestroy(uaPtr: Long)
-    external fun nativeUaSetCustomHeader(uaPtr: Long, name: String, value: String): Int
     external fun nativeUaSendOptions(uaPtr: Long, targetUri: String): Int
     external fun nativeResetTransports(reRegister: Boolean, reinvite: Boolean): Int
 
-    external fun nativeDial(uaPtr: Long, targetUri: String): Long
+    external fun nativeDialWithCaller(
+        uaPtr: Long, targetUri: String, caller: String, result: LongArray,
+    ): Int
     external fun nativeAnswer(uaPtr: Long, callPtr: Long): Int
     external fun nativeHangup(uaPtr: Long, callPtr: Long, code: Int, reason: String)
     external fun nativeSetMute(callPtr: Long, muted: Boolean): Int

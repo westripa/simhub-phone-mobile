@@ -23,6 +23,7 @@ const _dialMessages = <String, String>{
   'CORE_UNAVAILABLE': '通话服务尚未就绪，请稍后重试。',
   'INVALID_DESTINATION': '系统没有收到有效的被叫号码，请检查号码后重试。',
   'NETWORK_OFFLINE': '手机当前没有网络连接，请联网后再拨。',
+  'BARESIP_ERROR': 'Baresip 未能发起呼叫，请检查网络和所选主叫的注册状态。',
   'PJSIP_ERROR': '通话引擎未能发起呼叫，请检查网络和线路注册状态。',
 };
 
@@ -37,6 +38,9 @@ String dialDiagnostic(String attemptId, CallEndInfo? info) {
   final status = info?.nativeStatus;
   if (code == 'PJSIP_ERROR' && status != null && status >= 10000 && status <= 999999) {
     return 'PJSIP $status · $attemptId';
+  }
+  if (code == 'BARESIP_ERROR' && status != null && status >= 1 && status <= 65535) {
+    return 'Baresip $status · $attemptId';
   }
   return '$code · $attemptId';
 }
