@@ -1,5 +1,6 @@
 package local.simhub.phone
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -25,6 +26,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import local.simhub.phone.audio.AudioRouteHelper
 import local.simhub.phone.audio.DialpadFeedbackHelper
@@ -52,9 +54,13 @@ class PhoneCallService : Service() {
         private const val NOTIFICATION_INCOMING = 1001
         private const val NOTIFICATION_ACTIVE = 1002
         private const val KEEP_ALIVE_INTERVAL_MS = 20_000L
+        private const val KEEP_ALIVE_ALARM_INTERVAL_MS = 110_000L
+        private const val KEEP_ALIVE_WAKE_LOCK_MS = 8_000L
+        private const val ALARM_REQUEST_CODE = 1009
         const val EXTRA_FROM_INCOMING_CALL = "from_incoming_call"
         private const val ACTION_START_CORE = "local.simhub.phone.START_CORE"
         private const val ACTION_PUSH_WAKEUP = "local.simhub.phone.PUSH_WAKEUP"
+        private const val ACTION_KEEPALIVE_ALARM = "local.simhub.phone.KEEPALIVE_ALARM"
         private const val ACTION_READY = "local.simhub.phone.READY"
         private const val ACTION_INCOMING = "local.simhub.phone.INCOMING"
         private const val ACTION_ACTIVE = "local.simhub.phone.ACTIVE"
@@ -178,6 +184,9 @@ class PhoneCallService : Service() {
                                 }
                             }
                             "incoming" -> {
+                                // Synchronously grab CPU + screen wake locks before async service
+                                // start so Doze/deep-sleep cannot suspend the thread mid-ring.
+                                activeInstance?.acquireRingWakeLock()
                                 IncomingRingController.startRinging(context, callId)
                                 if (PhoneRuntime.telecomCallId != callId) {
                                     PhoneRuntime.telecomCallId = callId
@@ -397,8 +406,11 @@ class PhoneCallService : Service() {
     private lateinit var manager: NotificationManager
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
+    private val ringWakeLockMonitor = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var ringWakeLock: PowerManager.WakeLock? = null
+    private var ringPartialWakeLock: PowerManager.WakeLock? = null
+    private var keepAliveWakeLock: PowerManager.WakeLock? = null
     private var proximityWakeLock: PowerManager.WakeLock? = null
     private var currentCallAudioRoute: String = AudioRouteHelper.ROUTE_EARPIECE
     private var wifiLock: WifiManager.WifiLock? = null
@@ -409,6 +421,7 @@ class PhoneCallService : Service() {
     private var audioDeviceCallback: AudioDeviceCallback? = null
     private var commDeviceListener: Any? = null
     private var screenReceiverRegistered = false
+    private var keepAliveAlarmReceiverRegistered = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val keepAliveRunnable = object : Runnable {
@@ -429,6 +442,20 @@ class PhoneCallService : Service() {
                 Log.i(TAG, "screen on, refreshing SIP transport & registration")
                 PhoneRuntime.core?.keepAliveOrRefresh(forceRegister = true)
             }
+        }
+    }
+
+    private val keepAliveAlarmReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_KEEPALIVE_ALARM) return
+            if (!hasEnabledAccounts()) {
+                cancelKeepAliveAlarm()
+                return
+            }
+            acquireKeepAliveWakeLock()
+            Log.i(TAG, "wakeup alarm fired; refreshing SIP registration")
+            PhoneRuntime.core?.keepAliveOrRefresh(forceRegister = true)
+            scheduleKeepAliveAlarm()
         }
     }
 
@@ -559,7 +586,22 @@ class PhoneCallService : Service() {
         }.onFailure { err ->
             Log.w(TAG, "registerReceiver ACTION_SCREEN_ON failed: ${err.message}")
         }
+        runCatching {
+            val alarmFilter = IntentFilter(ACTION_KEEPALIVE_ALARM)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(keepAliveAlarmReceiver, alarmFilter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(keepAliveAlarmReceiver, alarmFilter)
+            }
+            keepAliveAlarmReceiverRegistered = true
+        }.onFailure { err ->
+            Log.w(TAG, "registerReceiver ACTION_KEEPALIVE_ALARM failed: ${err.message}")
+        }
         mainHandler.postDelayed(keepAliveRunnable, KEEP_ALIVE_INTERVAL_MS)
+        if (hasEnabledAccounts()) {
+            scheduleKeepAliveAlarm()
+        }
     }
 
     private fun hasEnabledAccounts(): Boolean =
@@ -598,6 +640,11 @@ class PhoneCallService : Service() {
                 }
                 showCurrentNotification()
                 ensureCoreBootstrapped()
+                if (hasEnabled) {
+                    scheduleKeepAliveAlarm()
+                } else {
+                    cancelKeepAliveAlarm()
+                }
                 return if (hasEnabled || PhoneRuntime.pendingConfig != null) {
                     START_STICKY
                 } else {
@@ -621,7 +668,13 @@ class PhoneCallService : Service() {
                 IncomingRingController.stopRinging(applicationContext)
                 stopRingWakeLock()
                 showCurrentNotification()
-                return if (hasEnabledAccounts()) START_STICKY else START_NOT_STICKY
+                val hasEnabled = hasEnabledAccounts()
+                if (hasEnabled) {
+                    scheduleKeepAliveAlarm()
+                } else {
+                    cancelKeepAliveAlarm()
+                }
+                return if (hasEnabled) START_STICKY else START_NOT_STICKY
             }
             ACTION_INCOMING -> {
                 val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: return START_STICKY
@@ -684,10 +737,19 @@ class PhoneCallService : Service() {
         mainHandler.removeCallbacks(keepAliveRunnable)
         mainHandler.removeCallbacks(networkChangedRunnable)
         mainHandler.removeCallbacks(networkLostRunnable)
+        cancelKeepAliveAlarm()
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenOnReceiver) }
             screenReceiverRegistered = false
         }
+        if (keepAliveAlarmReceiverRegistered) {
+            runCatching { unregisterReceiver(keepAliveAlarmReceiver) }
+            keepAliveAlarmReceiverRegistered = false
+        }
+        keepAliveWakeLock?.let { wl ->
+            runCatching { if (wl.isHeld) wl.release() }
+        }
+        keepAliveWakeLock = null
         runCatching {
             connectivityManager?.unregisterNetworkCallback(networkCallback)
         }
@@ -935,32 +997,101 @@ class PhoneCallService : Service() {
         }
     }
 
-    private fun acquireRingWakeLock() {
-        if (ringWakeLock?.isHeld == true) return
-        val power = getSystemService(PowerManager::class.java) ?: return
-        @Suppress("DEPRECATION")
-        ringWakeLock = runCatching {
-            power.newWakeLock(
-                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
-                    PowerManager.ACQUIRE_CAUSES_WAKEUP or
-                    PowerManager.ON_AFTER_RELEASE,
-                "SimHubPhone:incoming_ring",
-            ).apply {
-                setReferenceCounted(false)
-                acquire(35_000L)
+    private fun keepAliveAlarmIntent(): PendingIntent =
+        PendingIntent.getBroadcast(
+            this,
+            ALARM_REQUEST_CODE,
+            Intent(ACTION_KEEPALIVE_ALARM).setPackage(packageName),
+            pendingIntentFlags(),
+        )
+
+    private fun scheduleKeepAliveAlarm() {
+        if (!hasEnabledAccounts()) {
+            cancelKeepAliveAlarm()
+            return
+        }
+        val alarm = getSystemService(AlarmManager::class.java) ?: return
+        val triggerAt = SystemClock.elapsedRealtime() + KEEP_ALIVE_ALARM_INTERVAL_MS
+        val pi = keepAliveAlarmIntent()
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarm.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                alarm.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
             }
         }.onFailure { err ->
-            Log.w(TAG, "acquireRingWakeLock failed: ${err.message}")
-        }.getOrNull()
+            Log.w(TAG, "scheduleKeepAliveAlarm failed: ${err.message}")
+        }
+    }
+
+    private fun cancelKeepAliveAlarm() {
+        val alarm = getSystemService(AlarmManager::class.java) ?: return
+        runCatching { alarm.cancel(keepAliveAlarmIntent()) }
+    }
+
+    private fun acquireKeepAliveWakeLock() {
+        val power = getSystemService(PowerManager::class.java) ?: return
+        val wl = keepAliveWakeLock ?: power.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "SimHubPhone:keepalive_tick",
+        ).apply {
+            setReferenceCounted(false)
+            keepAliveWakeLock = this
+        }
+        runCatching { wl.acquire(KEEP_ALIVE_WAKE_LOCK_MS) }
+            .onFailure { err -> Log.w(TAG, "acquireKeepAliveWakeLock failed: ${err.message}") }
+    }
+
+    private fun acquireRingWakeLock() {
+        val power = getSystemService(PowerManager::class.java) ?: return
+        synchronized(ringWakeLockMonitor) {
+            if (ringPartialWakeLock?.isHeld != true) {
+                ringPartialWakeLock = runCatching {
+                    power.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "SimHubPhone:incoming_cpu",
+                    ).apply {
+                        setReferenceCounted(false)
+                        acquire(35_000L)
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "acquireRingPartialWakeLock failed: ${err.message}")
+                }.getOrNull()
+            }
+            if (ringWakeLock?.isHeld != true) {
+                @Suppress("DEPRECATION")
+                ringWakeLock = runCatching {
+                    power.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                            PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                            PowerManager.ON_AFTER_RELEASE,
+                        "SimHubPhone:incoming_ring",
+                    ).apply {
+                        setReferenceCounted(false)
+                        acquire(35_000L)
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "acquireRingWakeLock failed: ${err.message}")
+                }.getOrNull()
+            }
+        }
     }
 
     private fun stopRingWakeLock() {
-        ringWakeLock?.let { wl ->
-            runCatching {
-                if (wl.isHeld) wl.release()
+        synchronized(ringWakeLockMonitor) {
+            ringWakeLock?.let { wl ->
+                runCatching {
+                    if (wl.isHeld) wl.release()
+                }
             }
+            ringWakeLock = null
+            ringPartialWakeLock?.let { wl ->
+                runCatching {
+                    if (wl.isHeld) wl.release()
+                }
+            }
+            ringPartialWakeLock = null
         }
-        ringWakeLock = null
     }
 
     private fun showForeground(id: Int, notification: Notification) {
