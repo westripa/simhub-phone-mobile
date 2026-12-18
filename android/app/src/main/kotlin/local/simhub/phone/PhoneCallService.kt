@@ -328,7 +328,7 @@ class PhoneCallService : Service() {
                 token == "CARRIER_BUSY" -> "对方正在通话中或忙线。"
                 token == "CARRIER_CALL_REJECTED" -> "对方拒绝了来电。"
                 token == "CARRIER_NO_ANSWER" -> "对方无人接听。"
-                token == "CARRIER_CREDIT_LIMIT" -> "当前号码余额不足，无法拨打。"
+                token == "CARRIER_CREDIT_LIMIT" -> "运营商计费拦截：可能是本机线路余额/套餐不足，或对方号码欠费停机。"
                 token == "CARRIER_SERVICE_DENIED" -> "运营商拒绝提供本次通话服务。"
                 token == "CARRIER_USER_UNKNOWN" -> "拨打的号码不存在。"
                 token == "CARRIER_AUTH_REJECTED" -> "当前线路被运营商限制呼出。"

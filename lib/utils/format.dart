@@ -350,9 +350,9 @@ String? formatRegistrationError(String? raw) {
     case 'CARRIER_CREDIT_LIMIT':
       return (
         outcome: CallOutcome.failed,
-        noticeTitle: '余额不足',
-        noticeMessage: '当前号码余额不足，无法拨打。',
-        recordReason: '当前号码余额不足，无法拨打。',
+        noticeTitle: '余额不足或计费受限',
+        noticeMessage: '运营商计费拦截：可能是本机线路余额/套餐不足，或对方号码欠费停机。',
+        recordReason: '运营商计费拦截：可能是本机线路余额/套餐不足，或对方号码欠费停机。',
         isWarning: false,
       );
     case 'CARRIER_SERVICE_DENIED':
@@ -655,9 +655,9 @@ String? formatRegistrationError(String? raw) {
       ),
     402 => (
         outcome: CallOutcome.failed,
-        noticeTitle: '余额不足',
-        noticeMessage: '当前号码余额不足，无法拨打。',
-        recordReason: '当前号码余额不足，无法拨打。',
+        noticeTitle: '余额不足或计费受限',
+        noticeMessage: '运营商计费拦截：可能是本机线路余额/套餐不足，或对方号码欠费停机。',
+        recordReason: '运营商计费拦截：可能是本机线路余额/套餐不足，或对方号码欠费停机。',
         isWarning: false,
       ),
     401 || 407 => (

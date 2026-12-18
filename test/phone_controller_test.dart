@@ -426,8 +426,11 @@ void main() {
 
     expect(controller.call, isNull);
     expect(controller.history.first.outcome, CallOutcome.failed);
-    expect(controller.history.first.endReason, '当前号码余额不足，无法拨打。');
-    expect(controller.callNotice?.title, '余额不足');
+    expect(
+      controller.history.first.endReason,
+      '运营商计费拦截：可能是本机线路余额/套餐不足，或对方号码欠费停机。',
+    );
+    expect(controller.callNotice?.title, '余额不足或计费受限');
     expect(controller.callNotice?.isWarning, isFalse);
   });
 
