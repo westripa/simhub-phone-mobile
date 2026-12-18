@@ -38,6 +38,7 @@ data class SoundSettings(
     val dialpadHapticStrength: String = STRENGTH_MEDIUM,
     val dialpadToneEnabled: Boolean = true,
     val callStateVibrate: Boolean = true,
+    val aiNoiseSuppression: Boolean = true,
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "ringtone_mode" to ringtoneMode,
@@ -55,6 +56,7 @@ data class SoundSettings(
         "dialpad_haptic_strength" to dialpadHapticStrength,
         "dialpad_tone_enabled" to dialpadToneEnabled,
         "call_state_vibrate" to callStateVibrate,
+        "ai_noise_suppression" to aiNoiseSuppression,
     )
 
     companion object {
@@ -168,12 +170,17 @@ object SoundSettingsStore {
             vibrator?.hasVibrator() == true
         }.getOrDefault(false)
 
+        val aiNoiseSupported =
+            local.simhub.phone.sip.SipCoreFactory.activeEngine() ==
+                local.simhub.phone.sip.SipCoreFactory.ENGINE_BARESIP
+
         return mapOf(
             "supported" to true,
             "system_default_ringtone_title" to defaultTitle,
             "system_ringer_mode" to ringerMode,
             "system_ring_volume_pct" to ringVolumePct,
             "has_vibrator" to hasVibrator,
+            "ai_noise_suppression_supported" to aiNoiseSupported,
         )
     }
 
@@ -380,6 +387,7 @@ object SoundSettingsStore {
             dialpadHapticStrength = strength,
             dialpadToneEnabled = map["dialpad_tone_enabled"] != false,
             callStateVibrate = map["call_state_vibrate"] != false,
+            aiNoiseSuppression = map["ai_noise_suppression"] != false,
         )
     }
 
@@ -399,6 +407,7 @@ object SoundSettingsStore {
         dialpadHapticStrength = normalizeStrength(obj.optString("dialpad_haptic_strength")),
         dialpadToneEnabled = obj.optBoolean("dialpad_tone_enabled", true),
         callStateVibrate = obj.optBoolean("call_state_vibrate", true),
+        aiNoiseSuppression = obj.optBoolean("ai_noise_suppression", true),
     )
 
     private fun toJson(s: SoundSettings): JSONObject = JSONObject().apply {
@@ -417,6 +426,7 @@ object SoundSettingsStore {
         put("dialpad_haptic_strength", s.dialpadHapticStrength)
         put("dialpad_tone_enabled", s.dialpadToneEnabled)
         put("call_state_vibrate", s.callStateVibrate)
+        put("ai_noise_suppression", s.aiNoiseSuppression)
     }
 
     private fun normalizeMode(raw: String?): String {

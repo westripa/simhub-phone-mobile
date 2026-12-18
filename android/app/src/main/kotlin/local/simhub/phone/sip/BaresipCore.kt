@@ -14,6 +14,7 @@ import android.util.Log
 import local.simhub.phone.PhoneRuntime
 import local.simhub.phone.StoredSipAccount
 import local.simhub.phone.audio.AudioRouteHelper
+import local.simhub.phone.audio.SoundSettingsStore
 import java.io.File
 import java.security.KeyStore
 import java.time.Instant
@@ -1037,6 +1038,10 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     private fun ensureEngine(nullAudio: Boolean, allowSelfSignedTls: Boolean) {
         if (engineStarted) return
         BaresipNative.ensureLoaded()
+        val aiDenoise = PhoneRuntime.context?.let {
+            SoundSettingsStore.load(it).aiNoiseSuppression
+        } ?: true
+        BaresipNative.nativeSetNoiseSuppression(aiDenoise)
         engineVerifyServer = !allowSelfSignedTls
         engineNullAudio = nullAudio
 

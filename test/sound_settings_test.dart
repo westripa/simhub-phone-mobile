@@ -41,6 +41,7 @@ void main() {
       dialpadHapticStrength: HapticStrength.strong,
       dialpadToneEnabled: false,
       callStateVibrate: false,
+      aiNoiseSuppression: false,
     );
 
     final decoded = PhoneSoundSettings.fromMap(original.toMap());
@@ -54,6 +55,7 @@ void main() {
     expect(decoded.dialpadHapticStrength, HapticStrength.strong);
     expect(decoded.dialpadToneEnabled, isFalse);
     expect(decoded.callStateVibrate, isFalse);
+    expect(decoded.aiNoiseSuppression, isFalse);
 
     final fallback = PhoneSoundSettings.fromMap({
       'ringtone_mode': 'unknown_mode',
@@ -65,6 +67,7 @@ void main() {
     expect(fallback.ringtoneVolume, 100);
     expect(fallback.vibrationPattern, VibrationPattern.standard);
     expect(fallback.dialpadHapticStrength, HapticStrength.medium);
+    expect(fallback.aiNoiseSuppression, isTrue);
 
     final env = SoundEnvironment.fromMap({
       'supported': true,
@@ -72,11 +75,13 @@ void main() {
       'system_ringer_mode': 'vibrate',
       'system_ring_volume_pct': 0,
       'has_vibrator': true,
+      'ai_noise_suppression_supported': true,
     });
     expect(env.supported, isTrue);
     expect(env.systemDefaultRingtoneTitle, 'MiRemix');
     expect(env.systemRingerMode, SystemRingerMode.vibrate);
     expect(env.isSystemMuted, isTrue);
+    expect(env.aiNoiseSuppressionSupported, isTrue);
   });
 
   test('PhoneController loads, picks, updates and deletes sound settings', () async {
@@ -362,6 +367,37 @@ void main() {
     );
     Navigator.of(shellContext).pop();
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('SoundSettingsPage toggles AI noise suppression when supported by engine', (
+    tester,
+  ) async {
+    _setPhoneViewport(tester);
+    final core = FakePhoneCore()
+      ..soundEnvironment = const SoundEnvironment(
+        supported: true,
+        aiNoiseSuppressionSupported: true,
+      );
+    final controller = PhoneController(core: core, history: []);
+    addTearDown(controller.dispose);
+    await controller.start();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SoundSettingsPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final toggleFinder = find.text('AI 语音降噪（RNNoise）');
+    await tester.scrollUntilVisible(toggleFinder, 250);
+    expect(toggleFinder, findsOneWidget);
+    expect(controller.soundSettings.aiNoiseSuppression, isTrue);
+
+    await tester.tap(toggleFinder);
+    await tester.pumpAndSettle();
+    expect(controller.soundSettings.aiNoiseSuppression, isFalse);
+    expect(core.soundSettings.aiNoiseSuppression, isFalse);
   });
 }
 

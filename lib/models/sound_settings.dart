@@ -85,6 +85,7 @@ class SoundEnvironment {
     this.systemRingerMode = SystemRingerMode.normal,
     this.systemRingVolumePct = 100,
     this.hasVibrator = true,
+    this.aiNoiseSuppressionSupported = false,
   });
 
   final bool supported;
@@ -92,6 +93,7 @@ class SoundEnvironment {
   final SystemRingerMode systemRingerMode;
   final int systemRingVolumePct;
   final bool hasVibrator;
+  final bool aiNoiseSuppressionSupported;
 
   bool get isSystemMuted =>
       supported &&
@@ -107,6 +109,8 @@ class SoundEnvironment {
       systemRingerMode: SystemRingerMode.fromWire(map['system_ringer_mode']),
       systemRingVolumePct: vol,
       hasVibrator: map['has_vibrator'] != false,
+      aiNoiseSuppressionSupported:
+          map['ai_noise_suppression_supported'] == true,
     );
   }
 }
@@ -128,6 +132,7 @@ class PhoneSoundSettings {
     this.dialpadHapticStrength = HapticStrength.medium,
     this.dialpadToneEnabled = true,
     this.callStateVibrate = true,
+    this.aiNoiseSuppression = true,
   });
 
   final RingtoneMode ringtoneMode;
@@ -145,6 +150,7 @@ class PhoneSoundSettings {
   final HapticStrength dialpadHapticStrength;
   final bool dialpadToneEnabled;
   final bool callStateVibrate;
+  final bool aiNoiseSuppression;
 
   bool get hasCustomFile => customFilePath.trim().isNotEmpty;
   bool get hasSystemUri => ringtoneUri.trim().isNotEmpty;
@@ -177,6 +183,7 @@ class PhoneSoundSettings {
     HapticStrength? dialpadHapticStrength,
     bool? dialpadToneEnabled,
     bool? callStateVibrate,
+    bool? aiNoiseSuppression,
   }) {
     return PhoneSoundSettings(
       ringtoneMode: ringtoneMode ?? this.ringtoneMode,
@@ -196,6 +203,7 @@ class PhoneSoundSettings {
           dialpadHapticStrength ?? this.dialpadHapticStrength,
       dialpadToneEnabled: dialpadToneEnabled ?? this.dialpadToneEnabled,
       callStateVibrate: callStateVibrate ?? this.callStateVibrate,
+      aiNoiseSuppression: aiNoiseSuppression ?? this.aiNoiseSuppression,
     );
   }
 
@@ -215,6 +223,7 @@ class PhoneSoundSettings {
         'dialpad_haptic_strength': dialpadHapticStrength.wireName,
         'dialpad_tone_enabled': dialpadToneEnabled,
         'call_state_vibrate': callStateVibrate,
+        'ai_noise_suppression': aiNoiseSuppression,
       };
 
   factory PhoneSoundSettings.fromMap(Map<Object?, Object?> map) {
@@ -239,6 +248,7 @@ class PhoneSoundSettings {
           HapticStrength.fromWire(map['dialpad_haptic_strength']),
       dialpadToneEnabled: map['dialpad_tone_enabled'] != false,
       callStateVibrate: map['call_state_vibrate'] != false,
+      aiNoiseSuppression: map['ai_noise_suppression'] != false,
     );
   }
 }

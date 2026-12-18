@@ -524,6 +524,26 @@ class _SoundSettingsPageState extends State<SoundSettingsPage>
                   ],
                 ),
               ),
+              if (env.aiNoiseSuppressionSupported) ...[
+                const SizedBox(height: 18),
+                const _SectionHeader(
+                  icon: Icons.graphic_eq_outlined,
+                  title: '通话语音增强',
+                ),
+                const SizedBox(height: 8),
+                Card(
+                  child: SwitchListTile(
+                    title: const Text('AI 语音降噪（RNNoise）'),
+                    subtitle: const Text(
+                      '实时滤除环境风噪、键盘声与底噪（通话中可随时切换；关闭后仍保留防喷麦高通滤波）',
+                    ),
+                    value: settings.aiNoiseSuppression,
+                    onChanged: (value) => controller.updateSoundSettings(
+                      settings.copyWith(aiNoiseSuppression: value),
+                    ),
+                  ),
+                ),
+              ],
             ],
             ),
           ),

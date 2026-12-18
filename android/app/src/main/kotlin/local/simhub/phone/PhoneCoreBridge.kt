@@ -317,6 +317,13 @@ class PhoneCoreBridge(
                     val args = call.arguments as? Map<*, *>
                         ?: throw IllegalArgumentException("saveSoundSettings requires a map")
                     val saved = SoundSettingsStore.save(requireContext(), args)
+                    if (local.simhub.phone.sip.SipCoreFactory.activeEngine() ==
+                        local.simhub.phone.sip.SipCoreFactory.ENGINE_BARESIP
+                    ) {
+                        local.simhub.phone.sip.BaresipNative.setNoiseSuppressionIfLoaded(
+                            saved.aiNoiseSuppression,
+                        )
+                    }
                     result.success(saved.toMap())
                 }
                 "pickSystemRingtone" -> {
