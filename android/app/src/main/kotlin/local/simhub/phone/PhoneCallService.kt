@@ -17,6 +17,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -396,6 +397,8 @@ class PhoneCallService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var connectivityManager: ConnectivityManager? = null
     private var lastNetworkHandle: Long? = null
+    private var lastLinkSignature: String? = null
+    private var networkWasLost = false
     private var audioDeviceCallback: AudioDeviceCallback? = null
     private var commDeviceListener: Any? = null
     private var screenReceiverRegistered = false
@@ -422,6 +425,45 @@ class PhoneCallService : Service() {
         }
     }
 
+    private val networkChangedRunnable = Runnable {
+        Log.i(TAG, "network settled (handle=$lastNetworkHandle); refreshing SIP transport & registration")
+        PhoneRuntime.core?.onNetworkChanged()
+    }
+
+    private val networkLostRunnable = Runnable {
+        val active = connectivityManager?.activeNetwork
+        if (active == null) {
+            networkWasLost = true
+            lastNetworkHandle = null
+            lastLinkSignature = null
+            Log.i(TAG, "default network lost; notifying SIP core")
+            PhoneRuntime.core?.onNetworkLost()
+        }
+    }
+
+    private fun buildLinkSignature(props: LinkProperties?): String {
+        if (props == null) return ""
+        val ifname = props.interfaceName.orEmpty()
+        val ips = props.linkAddresses
+            .mapNotNull { it.address }
+            .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isAnyLocalAddress }
+            .mapNotNull { it.hostAddress?.substringBefore('%') }
+            .sorted()
+            .joinToString(",")
+        if (ips.isEmpty()) return ""
+        val dns = props.dnsServers
+            .mapNotNull { it.hostAddress?.substringBefore('%') }
+            .sorted()
+            .joinToString(",")
+        return "$ifname|$ips|$dns"
+    }
+
+    private fun scheduleNetworkChanged() {
+        mainHandler.removeCallbacks(networkLostRunnable)
+        mainHandler.removeCallbacks(networkChangedRunnable)
+        mainHandler.postDelayed(networkChangedRunnable, 250L)
+    }
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -429,15 +471,53 @@ class PhoneCallService : Service() {
             } else {
                 0L
             }
-            mainHandler.post { local.simhub.phone.mobile.DeviceAccess.refresh() }
-            val switched = lastNetworkHandle != null && lastNetworkHandle != handle
-            lastNetworkHandle = handle
-            if (switched) {
-                Log.i(TAG, "network switched, refreshing SIP transport & registration")
-                PhoneRuntime.core?.onNetworkChanged()
+            mainHandler.post {
+                mainHandler.removeCallbacks(networkLostRunnable)
+                local.simhub.phone.mobile.DeviceAccess.refresh()
+                val props = runCatching { connectivityManager?.getLinkProperties(network) }.getOrNull()
+                val sig = buildLinkSignature(props)
+                val switched = networkWasLost ||
+                    (lastNetworkHandle != null && lastNetworkHandle != handle) ||
+                    (sig.isNotEmpty() && lastLinkSignature != null && lastLinkSignature != sig)
+                networkWasLost = false
+                lastNetworkHandle = handle
+                if (sig.isNotEmpty()) lastLinkSignature = sig
+                if (switched) {
+                    scheduleNetworkChanged()
+                } else {
+                    Log.i(TAG, "network available, verifying SIP transport & registration")
+                    PhoneRuntime.core?.keepAliveOrRefresh(forceRegister = false)
+                }
+            }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                network.networkHandle
             } else {
-                Log.i(TAG, "network available, verifying SIP transport & registration")
-                PhoneRuntime.core?.keepAliveOrRefresh(forceRegister = false)
+                0L
+            }
+            val sig = buildLinkSignature(linkProperties)
+            if (sig.isEmpty()) return
+            mainHandler.post {
+                mainHandler.removeCallbacks(networkLostRunnable)
+                val changed = networkWasLost ||
+                    (lastNetworkHandle != null && lastNetworkHandle != handle) ||
+                    (lastLinkSignature != null && lastLinkSignature != sig)
+                networkWasLost = false
+                lastNetworkHandle = handle
+                lastLinkSignature = sig
+                if (changed) {
+                    scheduleNetworkChanged()
+                }
+            }
+        }
+
+        override fun onLost(network: Network) {
+            mainHandler.post {
+                mainHandler.removeCallbacks(networkLostRunnable)
+                // Brief grace period for Wi-Fi <-> cellular handoff before declaring offline.
+                mainHandler.postDelayed(networkLostRunnable, 350L)
             }
         }
     }
@@ -595,6 +675,8 @@ class PhoneCallService : Service() {
     override fun onDestroy() {
         local.simhub.phone.mobile.DeviceAccess.configure(emptyList())
         mainHandler.removeCallbacks(keepAliveRunnable)
+        mainHandler.removeCallbacks(networkChangedRunnable)
+        mainHandler.removeCallbacks(networkLostRunnable)
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenOnReceiver) }
             screenReceiverRegistered = false

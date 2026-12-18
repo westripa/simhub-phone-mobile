@@ -23,6 +23,7 @@ interface NativeSipCore {
     fun keepAliveOrRefresh(forceRegister: Boolean = false)
     fun onPushWakeup(targetExtension: String = "")
     fun onNetworkChanged()
+    fun onNetworkLost()
     fun unregisterAll()
     fun accountsPayload(): List<Map<String, Any?>>
 

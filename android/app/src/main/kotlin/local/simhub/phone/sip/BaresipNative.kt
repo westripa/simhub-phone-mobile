@@ -68,6 +68,7 @@ internal object BaresipNative {
     external fun nativeStart(configText: String, callback: BaresipEventSink): Int
     external fun nativeStop()
     external fun nativeSetDnsServers(servers: Array<String>): Int
+    external fun nativeSetLocalAddresses(ifnames: Array<String>, addrs: Array<String>): Int
 
     external fun nativeUaAlloc(aor: String): Long
     external fun nativeUaRegister(uaPtr: Long): Int

@@ -16,6 +16,8 @@ import local.simhub.phone.StoredSipAccount
 import local.simhub.phone.audio.AudioRouteHelper
 import local.simhub.phone.audio.SoundSettingsStore
 import java.io.File
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.security.KeyStore
 import java.time.Instant
 import java.util.UUID
@@ -131,7 +133,8 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
 
     private var retryAttempt = 0
     private var retryScheduled = false
-    private val retryDelaysMs = longArrayOf(5_000L, 10_000L, 20_000L, 30_000L, 60_000L)
+    private var transportsResetNeeded = false
+    private val retryDelaysMs = longArrayOf(2_000L, 5_000L, 10_000L, 20_000L, 30_000L)
     private val retryRunnable = Runnable {
         retryScheduled = false
         ensureRegistered(fromTimer = true)
@@ -299,8 +302,15 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             retryScheduled = false
             return
         }
-        if (fromTimer) {
-            refreshAndroidDns()
+        if (fromTimer || transportsResetNeeded) {
+            val addrCount = refreshAndroidNetworkConfig()
+            if (transportsResetNeeded && addrCount > 0 && synchronized(callLock) { activeCall == null }) {
+                val err = runCatching {
+                    BaresipNative.nativeResetTransports(reRegister = false, reinvite = false)
+                }.getOrDefault(-1)
+                transportsResetNeeded = (err != 0)
+                Log.i(TAG, "rebuilt baresip transports before retry addrCount=$addrCount err=$err")
+            }
         }
         scheduleRegisterWave(pendingKeys)
     }
@@ -376,11 +386,13 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             return
         }
         Log.i(TAG, "push wakeup received target=${maskId(targetExtension)}")
-        refreshAndroidDns()
+        refreshAndroidNetworkConfig()
         if (synchronized(callLock) { activeCall == null }) {
             // Reset stale sockets without letting baresip burst-register all UAs at once;
             // scheduleRegisterWave handles throttled registration immediately after.
-            runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = false) }
+            val err = runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = false) }
+                .getOrDefault(-1)
+            transportsResetNeeded = (err != 0)
             scheduleRegisterWave(managedAccounts.keys.toList())
         }
     }
@@ -391,16 +403,68 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             return
         }
         if (!engineStarted || shuttingDown) return
-        Log.i(TAG, "network changed; refreshing DNS and resetting baresip transports")
-        refreshAndroidDns()
+        main.removeCallbacks(retryRunnable)
+        retryScheduled = false
+        retryAttempt = 0
+        keepAliveProbeSentAtMs.clear()
+        clearAllAuthRejections()
+
+        val addrCount = refreshAndroidNetworkConfig()
+        if (addrCount == 0) {
+            Log.i(TAG, "network changed but no usable local IP yet; waiting for link properties")
+            transportsResetNeeded = true
+            return
+        }
         val hasActive = synchronized(callLock) { activeCall != null }
+        Log.i(TAG, "network changed; refreshed $addrCount local IP(s) and resetting baresip transports (activeCall=$hasActive)")
+        val err = runCatching {
+            BaresipNative.nativeResetTransports(reRegister = false, reinvite = hasActive)
+        }.getOrDefault(-1)
+        transportsResetNeeded = (err != 0)
+        if (err != 0) {
+            Log.w(TAG, "nativeResetTransports returned err=$err")
+        }
         if (hasActive) {
             pendingRegRefreshAfterCall = true
-            runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = true) }
         } else {
-            runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = false) }
+            for (acc in storedOrder) {
+                if (acc.enabled && acc.hasCredential) {
+                    regStates[acc.accountKey] = "registering"
+                    regReasons[acc.accountKey] = null
+                }
+            }
+            emitAccountsSnapshot()
+            emitAggregateRegistration()
             scheduleRegisterWave(managedAccounts.keys.toList())
         }
+    }
+
+    override fun onNetworkLost() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { onNetworkLost() }
+            return
+        }
+        if (!engineStarted || shuttingDown) return
+        Log.i(TAG, "default network lost; flushing stale baresip transports")
+        regWaveGen++
+        main.removeCallbacks(retryRunnable)
+        retryScheduled = false
+        retryAttempt = 0
+        keepAliveProbeSentAtMs.clear()
+        transportsResetNeeded = true
+        val hasActive = synchronized(callLock) { activeCall != null }
+        if (!hasActive) {
+            runCatching { BaresipNative.nativeSetLocalAddresses(emptyArray(), emptyArray()) }
+            runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = false) }
+        }
+        for (acc in storedOrder) {
+            if (acc.enabled && acc.hasCredential) {
+                regStates[acc.accountKey] = "failed"
+                regReasons[acc.accountKey] = "网络已断开"
+            }
+        }
+        emitAccountsSnapshot()
+        emitAggregateRegistration(reason = "网络已断开")
     }
 
     override fun unregisterAll() {
@@ -1056,8 +1120,14 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             error("baresip engine startup failed: $err")
         }
         engineStarted = true
-        refreshAndroidDns()
-        Log.i(TAG, "baresip started verifyServer=$engineVerifyServer nullAudio=$nullAudio")
+        val addrCount = refreshAndroidNetworkConfig()
+        if (addrCount > 0) {
+            val resetErr = runCatching {
+                BaresipNative.nativeResetTransports(reRegister = false, reinvite = false)
+            }.getOrDefault(-1)
+            transportsResetNeeded = (resetErr != 0)
+        }
+        Log.i(TAG, "baresip started verifyServer=$engineVerifyServer nullAudio=$nullAudio localIps=$addrCount")
     }
 
     private fun shutdownEngineOnly() {
@@ -1230,6 +1300,48 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         }
     }
 
+    /**
+     * Synchronizes both active-network local interface IPs and DNS servers from Android
+     * [ConnectivityManager] into baresip's `network` instance so `uag_reset_transp` binds
+     * sockets on the current Wi-Fi/cellular interface instead of stale previous-network IPs.
+     */
+    private fun refreshAndroidNetworkConfig(): Int {
+        if (!engineStarted) return 0
+        val ctx = PhoneRuntime.context ?: return 0
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return 0
+        val network = cm.activeNetwork ?: return 0
+        val props = runCatching { cm.getLinkProperties(network) }.getOrNull() ?: return 0
+
+        val dnsServers = props.dnsServers
+            .mapNotNull { it.hostAddress?.substringBefore('%')?.takeIf { s -> s.isNotBlank() } }
+        if (dnsServers.isNotEmpty()) {
+            runCatching { BaresipNative.nativeSetDnsServers(dnsServers.toTypedArray()) }
+        }
+
+        val ifname = props.interfaceName?.trim().orEmpty().ifBlank { "net0" }
+        var ipv4: String? = null
+        var ipv6: String? = null
+        for (linkAddr in props.linkAddresses) {
+            val addr = linkAddr.address ?: continue
+            if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress) continue
+            val host = addr.hostAddress?.substringBefore('%')?.trim().orEmpty()
+            if (host.isEmpty()) continue
+            when (addr) {
+                is Inet4Address -> if (ipv4 == null) ipv4 = host
+                is Inet6Address -> if (ipv6 == null) ipv6 = host
+            }
+        }
+        val selectedIps = buildList {
+            ipv4?.let { add(it) }
+            ipv6?.let { add(it) }
+        }
+        if (selectedIps.isNotEmpty()) {
+            val ifnames = Array(selectedIps.size) { ifname }
+            runCatching { BaresipNative.nativeSetLocalAddresses(ifnames, selectedIps.toTypedArray()) }
+        }
+        return selectedIps.size
+    }
+
     private fun scheduleRegisterWave(sipKeys: List<String>) {
         val unique = sipKeys.distinct().filter { managedAccounts.containsKey(it) }
         if (unique.isEmpty()) return
@@ -1261,8 +1373,10 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         val unique = sipKeys.distinct().filter { managedAccounts.containsKey(it) }
         if (unique.isEmpty() || !engineStarted || shuttingDown) return
         Log.i(TAG, "recovering ${unique.size} stream SIP account(s) reason=$reason")
-        refreshAndroidDns()
-        runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = false) }
+        refreshAndroidNetworkConfig()
+        val err = runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = false) }
+            .getOrDefault(-1)
+        transportsResetNeeded = (err != 0)
         scheduleRegisterWave(unique)
     }
 

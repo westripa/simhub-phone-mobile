@@ -610,6 +610,14 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : local.simh
         ensureRegistered()
     }
 
+    override fun onNetworkLost() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { onNetworkLost() }
+            return
+        }
+        Log.i("PjsipCore", "default network lost")
+    }
+
     private fun isPermanentAuthFailure(code: Int): Boolean =
         code == 401 || code == 403 || code == 407
 

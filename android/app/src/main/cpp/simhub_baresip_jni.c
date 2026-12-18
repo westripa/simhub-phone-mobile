@@ -783,6 +783,65 @@ Java_local_simhub_phone_sip_BaresipNative_nativeSetDnsServers(
     return err;
 }
 
+JNIEXPORT jint JNICALL
+Java_local_simhub_phone_sip_BaresipNative_nativeSetLocalAddresses(
+    JNIEnv *env,
+    jobject thiz,
+    jobjectArray jIfnames,
+    jobjectArray jAddrs
+) {
+    (void)thiz;
+    if (!atomic_load(&g_running)) return -1;
+    jsize count = (jIfnames && jAddrs) ? (*env)->GetArrayLength(env, jAddrs) : 0;
+    jsize if_count = jIfnames ? (*env)->GetArrayLength(env, jIfnames) : 0;
+    if (if_count < count) count = if_count;
+    if (count > 16) count = 16;
+
+    struct sa addrs[16];
+    char ifnames[16][64];
+    int valid = 0;
+
+    for (jsize i = 0; i < count; i++) {
+        jstring jIf = (jstring)(*env)->GetObjectArrayElement(env, jIfnames, i);
+        jstring jIp = (jstring)(*env)->GetObjectArrayElement(env, jAddrs, i);
+        if (jIf && jIp) {
+            const char *if_s = (*env)->GetStringUTFChars(env, jIf, NULL);
+            const char *ip_s = (*env)->GetStringUTFChars(env, jIp, NULL);
+            if (if_s && ip_s && *if_s && *ip_s) {
+                struct sa sa;
+                if (sa_set_str(&sa, ip_s, 0) == 0 && !sa_is_loopback(&sa) && !sa_is_linklocal(&sa)) {
+                    addrs[valid] = sa;
+                    snprintf(ifnames[valid], sizeof(ifnames[valid]), "%s", if_s);
+                    valid++;
+                }
+            }
+            if (if_s) (*env)->ReleaseStringUTFChars(env, jIf, if_s);
+            if (ip_s) (*env)->ReleaseStringUTFChars(env, jIp, ip_s);
+        }
+        if (jIf) (*env)->DeleteLocalRef(env, jIf);
+        if (jIp) (*env)->DeleteLocalRef(env, jIp);
+    }
+
+    re_thread_enter();
+    int err = -1;
+    if (atomic_load(&g_running)) {
+        struct network *net = baresip_network();
+        if (net != NULL) {
+            net_flush_addresses(net);
+            err = 0;
+            for (int i = 0; i < valid; i++) {
+                int add_err = net_add_address_ifname(net, &addrs[i], ifnames[i]);
+                if (add_err != 0) {
+                    LOGW("net_add_address_ifname(%s, idx=%d) err=%d", ifnames[i], i, add_err);
+                }
+            }
+        }
+    }
+    re_thread_leave();
+    LOGI("updated baresip local addresses count=%d err=%d", valid, err);
+    return err;
+}
+
 JNIEXPORT jlong JNICALL
 Java_local_simhub_phone_sip_BaresipNative_nativeUaAlloc(
     JNIEnv *env,
