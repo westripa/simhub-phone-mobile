@@ -62,7 +62,11 @@ class PhoneCoreBridge(
                     val core = ensureCore()
                     if (stored.isNotEmpty()) {
                         core.syncAccounts(stored, registerNow = false)
-                        PhoneCallService.startCore(ctx)
+                        if (stored.any { it.enabled && it.hasCredential }) {
+                            PhoneCallService.startCore(ctx)
+                        } else {
+                            PhoneCallService.syncIdleState(ctx)
+                        }
                     }
                     result.success(core.accountsPayload())
                 }
@@ -75,8 +79,10 @@ class PhoneCoreBridge(
                     val stored = PhoneAccountStore.upsert(ctx, rawAccounts)
                     val core = ensureCore()
                     core.syncAccounts(stored, registerNow = registerNow)
-                    if (stored.any { it.enabled }) {
+                    if (stored.any { it.enabled && it.hasCredential }) {
                         PhoneCallService.startCore(ctx)
+                    } else {
+                        PhoneCallService.syncIdleState(ctx)
                     }
                     result.success(core.accountsPayload())
                 }
@@ -95,6 +101,11 @@ class PhoneCoreBridge(
                     val enabled = call.argument<Boolean>("enabled") == true
                     val stored = PhoneAccountStore.setEnabled(ctx, key, enabled)
                     ensureCore().syncAccounts(stored, registerNow = enabled)
+                    if (stored.any { it.enabled && it.hasCredential }) {
+                        PhoneCallService.startCore(ctx)
+                    } else {
+                        PhoneCallService.syncIdleState(ctx)
+                    }
                     result.success(null)
                 }
                 "removeAccount" -> {
@@ -102,6 +113,7 @@ class PhoneCoreBridge(
                     val key = call.argument<String>("account_key").orEmpty()
                     val stored = PhoneAccountStore.remove(ctx, key)
                     ensureCore().syncAccounts(stored, registerNow = false)
+                    PhoneCallService.syncIdleState(ctx)
                     result.success(null)
                 }
                 "removeAccounts" -> {
@@ -111,6 +123,7 @@ class PhoneCoreBridge(
                     val stored = PhoneAccountStore.removeMany(ctx, keys)
                     val core = ensureCore()
                     core.syncAccounts(stored, registerNow = false)
+                    PhoneCallService.syncIdleState(ctx)
                     result.success(core.accountsPayload())
                 }
                 "selectDefaultAccount" -> {

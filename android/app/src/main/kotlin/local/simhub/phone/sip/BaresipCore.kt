@@ -95,6 +95,8 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         private const val FORCE_REFRESH_MIN_IDLE_MS = 15_000L
         private const val UDP_FORCE_REFRESH_MIN_AGE_MS = 90_000L
         private const val REGISTERING_STALL_TIMEOUT_MS = 12_000L
+        private const val UNREGISTER_DRAIN_DELAY_MS = 2_000L
+        private const val IDLE_ENGINE_SHUTDOWN_DELAY_MS = 2_500L
         private const val AUTH_COOLDOWN_THRESHOLD = 3
         private const val AUTH_COOLDOWN_MS = 300_000L
         private const val MAX_TRACKED_REASON_CALLS = 32
@@ -116,6 +118,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     private val managedAccounts = LinkedHashMap<String, ManagedBaresipAccount>()
     private val managedBySipKey = ConcurrentHashMap<String, ManagedBaresipAccount>()
     private val sipKeyByUaPtr = ConcurrentHashMap<Long, String>()
+    private val drainingUas = LinkedHashMap<Long, Pair<String, Runnable>>()
     private val regStates = LinkedHashMap<String, String>()
     private val regReasons = LinkedHashMap<String, String?>()
     private val authRejectCounts = HashMap<String, Int>()
@@ -154,6 +157,14 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     private val registerWatchdogRunnable = Runnable {
         checkStalledRegistrations(SystemClock.elapsedRealtime())
     }
+    private val idleShutdownRunnable = Runnable {
+        if (!shuttingDown && engineStarted && managedAccounts.isEmpty() &&
+            synchronized(callLock) { activeCall == null }
+        ) {
+            Log.i(TAG, "no active SIP accounts remain after unregister drain; shutting down baresip engine")
+            shutdownEngineOnly()
+        }
+    }
 
     override fun isSpeakerOn(): Boolean = currentAudioRoute == "speaker"
 
@@ -181,6 +192,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     }
 
     override fun syncAccounts(accounts: List<StoredSipAccount>, registerNow: Boolean) {
+        main.removeCallbacks(idleShutdownRunnable)
         local.simhub.phone.mobile.DeviceAccess.configure(accounts)
         storedOrder.clear()
         storedOrder.addAll(accounts)
@@ -222,8 +234,16 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             val existing = managedAccounts.remove(sipKey) ?: continue
             managedBySipKey.remove(sipKey)
             sipKeyByUaPtr.remove(existing.uaPtr)
-            runCatching { BaresipNative.nativeUaUnregister(existing.uaPtr) }
-            runCatching { BaresipNative.nativeUaDestroy(existing.uaPtr) }
+            if (enabledBySipKey.containsKey(sipKey)) {
+                // Config changed in-place and is about to be recreated immediately.
+                flushDrainingUas(sipKey)
+                runCatching { BaresipNative.nativeUaUnregister(existing.uaPtr) }
+                runCatching { BaresipNative.nativeUaDestroy(existing.uaPtr) }
+            } else {
+                // Account removed or disabled: keep the UA alive briefly after unregistering
+                // so Digest 401 -> authenticated REGISTER (Expires: 0) completes on the wire.
+                scheduleUaDrainDestroy(sipKey, existing.uaPtr)
+            }
         }
         authRejectCounts.keys.retainAll(enabledBySipKey.keys)
         authCooldownUntilMs.keys.retainAll(enabledBySipKey.keys)
@@ -269,6 +289,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
                     }
                     continue
                 }
+                flushDrainingUas(sipKey)
                 if (createManagedAccount(sipKey, representative, group) && registerNow) {
                     toRegisterKeys.add(sipKey)
                 }
@@ -279,6 +300,9 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         emitAggregateRegistration()
         if (toRegisterKeys.isNotEmpty()) {
             scheduleRegisterWave(toRegisterKeys)
+        }
+        if (!needActiveEngine && engineStarted && managedAccounts.isEmpty()) {
+            main.postDelayed(idleShutdownRunnable, IDLE_ENGINE_SHUTDOWN_DELAY_MS)
         }
     }
 
@@ -745,6 +769,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         shuttingDown = true
         main.removeCallbacks(retryRunnable)
         main.removeCallbacks(registerWatchdogRunnable)
+        main.removeCallbacks(idleShutdownRunnable)
         retryScheduled = false
         val call = synchronized(callLock) {
             val cur = activeCall
@@ -880,12 +905,22 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         remoteUri: String,
         headers: String,
     ): Int {
+        val sipKey = sipKeyByUaPtr[uaPtr]
+        if (sipKey == null || !managedBySipKey.containsKey(sipKey)) {
+            Log.i(TAG, "rejected incoming call with 480 for removed or inactive SIP account")
+            return 480
+        }
+        val parsedHeaders = parseHeaders(headers)
+        val headerOwn = parsedHeaders["x-simhub-own-number"]?.takeIf { it.isNotBlank() }
+        if (resolveInboundStoredAccount(sipKey, headerOwn) == null) {
+            Log.i(TAG, "rejected incoming call with 480 for unbound or disabled own number")
+            return 480
+        }
         val isBusy = synchronized(callLock) { activeCall != null }
         if (isBusy) {
             Log.i(TAG, "rejected incoming call with 486 while call is active")
             return 486
         }
-        val parsedHeaders = parseHeaders(headers)
         val reasons = parseReasonHeaders(headers)
         if (sipCallId.isNotBlank()) {
             pendingInvites[sipCallId] = PendingInviteMeta(
@@ -1047,13 +1082,17 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     ) {
         val meta = if (sipCallId.isNotBlank()) pendingInvites.remove(sipCallId) else null
         val sipKey = sipKeyByUaPtr[uaPtr]
-        val managed = sipKey?.let { managedBySipKey[it] }
         val headers = meta?.headers ?: emptyMap()
         val headerLineId = headers["x-simhub-line-id"]?.takeIf { it.isNotBlank() }
         val headerPeer = headers["x-simhub-peer-number"]?.takeIf { it.isNotBlank() }
         val headerOwn = headers["x-simhub-own-number"]?.takeIf { it.isNotBlank() }
-        val matchedStored = sipKey?.let { resolveInboundStoredAccount(it, headerOwn) } ?: managed?.stored
-        val ownNum = headerOwn ?: matchedStored?.displayNumber.orEmpty()
+        val matchedStored = sipKey?.let { resolveInboundStoredAccount(it, headerOwn) }
+        if (matchedStored == null) {
+            Log.i(TAG, "dropping incoming call for unbound or disabled SIP account")
+            runCatching { BaresipNative.nativeHangup(uaPtr, callPtr, 480, "Temporarily Unavailable") }
+            return
+        }
+        val ownNum = headerOwn ?: matchedStored.displayNumber
         val rawRiskLevel = headers["x-simhub-risk-level"]?.trim()?.lowercase()
         val parsedRiskLevel = when (rawRiskLevel) {
             "warn", "suspect", "high_risk" -> rawRiskLevel
@@ -1070,14 +1109,14 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         val call = ActiveBaresipCall(
             uaPtr = uaPtr,
             callPtr = callPtr,
-            accountKey = matchedStored?.accountKey.orEmpty(),
+            accountKey = matchedStored.accountKey,
             incoming = true,
         ).apply {
             this.sipCallId = sipCallId
             phase = "incoming"
             peer = resolvedPeer
             ownNumber = ownNum
-            lineLabel = matchedStored?.label?.ifBlank { ownNum } ?: ownNum
+            lineLabel = matchedStored.label.ifBlank { ownNum }
             lineId = headerLineId
             transferSource = headers["x-simhub-transfer"]?.takeIf { it.isNotBlank() }
             transferReason = headers["x-simhub-transfer-reason"]?.takeIf { it.isNotBlank() }
@@ -1261,6 +1300,8 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         }
         regWaveGen++
         main.removeCallbacks(registerWatchdogRunnable)
+        main.removeCallbacks(idleShutdownRunnable)
+        flushDrainingUas()
         for ((_, managed) in managedAccounts) {
             runCatching { BaresipNative.nativeUaUnregister(managed.uaPtr) }
             runCatching { BaresipNative.nativeUaDestroy(managed.uaPtr) }
@@ -1712,18 +1753,70 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         return null
     }
 
-    private fun resolveInboundStoredAccount(sipKey: String, ownNumber: String?): StoredSipAccount? {
-        val candidates = storedSnapshot.filter { it.sipTransportKey() == sipKey }
-        if (candidates.isEmpty()) return null
-        if (!ownNumber.isNullOrBlank()) {
-            val clean = ownNumber.trim()
-            val digits = clean.removePrefix("+")
-            candidates.firstOrNull {
-                val p = it.phoneNumber.trim()
-                p.isNotEmpty() && (p == clean || p.removePrefix("+") == digits)
-            }?.let { return it }
+    private fun scheduleUaDrainDestroy(sipKey: String, uaPtr: Long) {
+        val destroyTask = Runnable {
+            drainingUas.remove(uaPtr)
+            if (engineStarted) {
+                runCatching { BaresipNative.nativeUaDestroy(uaPtr) }
+            }
         }
-        return candidates.firstOrNull { it.enabled } ?: candidates.first()
+        drainingUas[uaPtr] = sipKey to destroyTask
+        runCatching { BaresipNative.nativeUaUnregister(uaPtr) }
+        main.postDelayed(destroyTask, UNREGISTER_DRAIN_DELAY_MS)
+    }
+
+    private fun flushDrainingUas(onlySipKey: String? = null) {
+        val it = drainingUas.entries.iterator()
+        while (it.hasNext()) {
+            val (uaPtr, pair) = it.next()
+            if (onlySipKey != null && pair.first != onlySipKey) continue
+            main.removeCallbacks(pair.second)
+            it.remove()
+            if (engineStarted) {
+                runCatching { BaresipNative.nativeUaDestroy(uaPtr) }
+            }
+        }
+    }
+
+    private fun resolveInboundStoredAccount(sipKey: String, ownNumber: String?): StoredSipAccount? {
+        val enabledCandidates = storedSnapshot.filter {
+            it.enabled && it.hasCredential && it.sipTransportKey() == sipKey
+        }
+        if (enabledCandidates.isEmpty()) return null
+        val cleanOwn = ownNumber?.trim().orEmpty()
+        if (cleanOwn.isNotEmpty()) {
+            val ownDigits = cleanOwn.removePrefix("+")
+            val ownCanonical = local.simhub.phone.PhoneAccountStore.canonicalPhoneIdentity(cleanOwn, "")
+            enabledCandidates.firstOrNull { acc ->
+                val p = acc.phoneNumber.trim()
+                if (p.isNotEmpty() && (p == cleanOwn || p.removePrefix("+") == ownDigits)) {
+                    true
+                } else if (ownCanonical.isNotEmpty()) {
+                    val accCanonical = local.simhub.phone.PhoneAccountStore.canonicalPhoneIdentity(
+                        acc.phoneNumber,
+                        acc.username,
+                    )
+                    accCanonical.isNotEmpty() && accCanonical == ownCanonical
+                } else {
+                    false
+                }
+            }?.let { return it }
+            // Multiplexed device transports share one SIP UA across multiple DIDs; never ring
+            // for an X-SimHub-Own-Number that is cleared, disabled, or not bound on this device.
+            if (enabledCandidates.any { it.multiplex }) {
+                return null
+            }
+            if (ownCanonical.isNotEmpty()) {
+                val anyComparable = enabledCandidates.any {
+                    local.simhub.phone.PhoneAccountStore.canonicalPhoneIdentity(
+                        it.phoneNumber,
+                        it.username,
+                    ).isNotEmpty()
+                }
+                if (anyComparable) return null
+            }
+        }
+        return enabledCandidates.first()
     }
 
     private fun syncInitialCallAudioState() {

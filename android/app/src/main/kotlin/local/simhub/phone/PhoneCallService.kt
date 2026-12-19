@@ -56,6 +56,7 @@ class PhoneCallService : Service() {
         private const val KEEP_ALIVE_INTERVAL_MS = 20_000L
         private const val KEEP_ALIVE_ALARM_INTERVAL_MS = 110_000L
         private const val KEEP_ALIVE_WAKE_LOCK_MS = 8_000L
+        private const val IDLE_SERVICE_STOP_DELAY_MS = 2_600L
         private const val ALARM_REQUEST_CODE = 1009
         const val EXTRA_FROM_INCOMING_CALL = "from_incoming_call"
         private const val ACTION_START_CORE = "local.simhub.phone.START_CORE"
@@ -148,6 +149,15 @@ class PhoneCallService : Service() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, PhoneCallService::class.java))
+        }
+
+        fun syncIdleState(context: Context) {
+            val instance = activeInstance
+            if (instance != null) {
+                instance.onSyncIdleRequested()
+            } else if (PhoneAccountStore.loadAll(context).any { it.enabled && it.hasCredential }) {
+                startCore(context)
+            }
         }
 
         fun onCoreEvent(event: Map<String, Any?>) {
@@ -434,6 +444,13 @@ class PhoneCallService : Service() {
         }
     }
 
+    private val idleStopRunnable = Runnable {
+        if (!hasEnabledAccounts() && audioManager == null && PhoneRuntime.lastCall?.get("call") == null) {
+            Log.i(TAG, "no enabled SIP accounts remain; stopping foreground service")
+            stopSelf()
+        }
+    }
+
     private val screenOnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             // Skip forced re-REGISTER while a call is active (e.g. proximity wake-up
@@ -607,6 +624,19 @@ class PhoneCallService : Service() {
     private fun hasEnabledAccounts(): Boolean =
         PhoneAccountStore.loadAll(applicationContext).any { it.enabled && it.hasCredential }
 
+    private fun onSyncIdleRequested() {
+        mainHandler.post {
+            if (hasEnabledAccounts()) {
+                mainHandler.removeCallbacks(idleStopRunnable)
+                scheduleKeepAliveAlarm()
+            } else {
+                cancelKeepAliveAlarm()
+                mainHandler.removeCallbacks(idleStopRunnable)
+                mainHandler.postDelayed(idleStopRunnable, IDLE_SERVICE_STOP_DELAY_MS)
+            }
+        }
+    }
+
     private fun ensureCoreBootstrapped() {
         val existingCore = PhoneRuntime.core
         if (existingCore == null) {
@@ -641,9 +671,14 @@ class PhoneCallService : Service() {
                 showCurrentNotification()
                 ensureCoreBootstrapped()
                 if (hasEnabled) {
+                    mainHandler.removeCallbacks(idleStopRunnable)
                     scheduleKeepAliveAlarm()
                 } else {
                     cancelKeepAliveAlarm()
+                    mainHandler.removeCallbacks(idleStopRunnable)
+                    if (PhoneRuntime.pendingConfig == null) {
+                        mainHandler.postDelayed(idleStopRunnable, IDLE_SERVICE_STOP_DELAY_MS)
+                    }
                 }
                 return if (hasEnabled || PhoneRuntime.pendingConfig != null) {
                     START_STICKY
@@ -658,6 +693,7 @@ class PhoneCallService : Service() {
                     return START_NOT_STICKY
                 }
                 val targetExtension = intent.getStringExtra(EXTRA_EXTENSION).orEmpty()
+                mainHandler.removeCallbacks(idleStopRunnable)
                 showCurrentNotification()
                 acquireRingWakeLock()
                 ensureCoreBootstrapped()
@@ -670,9 +706,12 @@ class PhoneCallService : Service() {
                 showCurrentNotification()
                 val hasEnabled = hasEnabledAccounts()
                 if (hasEnabled) {
+                    mainHandler.removeCallbacks(idleStopRunnable)
                     scheduleKeepAliveAlarm()
                 } else {
                     cancelKeepAliveAlarm()
+                    mainHandler.removeCallbacks(idleStopRunnable)
+                    mainHandler.postDelayed(idleStopRunnable, IDLE_SERVICE_STOP_DELAY_MS)
                 }
                 return if (hasEnabled) START_STICKY else START_NOT_STICKY
             }
@@ -685,6 +724,7 @@ class PhoneCallService : Service() {
                 val riskLevel = intent.getStringExtra(EXTRA_RISK_LEVEL).orEmpty()
                 val riskTag = intent.getStringExtra(EXTRA_RISK_TAG).orEmpty()
                 IncomingRingController.startRinging(applicationContext, callId)
+                mainHandler.removeCallbacks(idleStopRunnable)
                 acquireRingWakeLock()
                 manager.cancel(NOTIFICATION_READY)
                 manager.cancel(NOTIFICATION_ACTIVE)
@@ -735,6 +775,7 @@ class PhoneCallService : Service() {
     override fun onDestroy() {
         local.simhub.phone.mobile.DeviceAccess.configure(emptyList())
         mainHandler.removeCallbacks(keepAliveRunnable)
+        mainHandler.removeCallbacks(idleStopRunnable)
         mainHandler.removeCallbacks(networkChangedRunnable)
         mainHandler.removeCallbacks(networkLostRunnable)
         cancelKeepAliveAlarm()

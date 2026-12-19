@@ -1071,7 +1071,24 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : local.simh
         val headerLineId = headers["x-simhub-line-id"]?.takeIf { it.isNotBlank() }
         val headerPeer = headers["x-simhub-peer-number"]?.takeIf { it.isNotBlank() }
         val headerOwn = headers["x-simhub-own-number"]?.takeIf { it.isNotBlank() }
-        val matchedStored = resolveInboundStoredAccount(sipKey, headerOwn) ?: managed.stored
+        val matchedStored = resolveInboundStoredAccount(sipKey, headerOwn)
+        if (matchedStored == null) {
+            var rejectedCall: PjsipCall? = null
+            runCatching {
+                rejectedCall = PjsipCall(this, managed.account, sipKey, prm.callId, incoming = true)
+                val rejectParam = CallOpParam(true)
+                rejectParam.statusCode = pjsip_status_code.PJSIP_SC_TEMPORARILY_UNAVAILABLE
+                rejectedCall?.answer(rejectParam)
+            }
+            rejectedCall?.let { toDelete ->
+                main.post {
+                    ensurePjThread("main")
+                    runCatching { toDelete.delete() }
+                }
+            }
+            Log.i("PjsipCore", "rejected incoming call with 480 for unbound or disabled own number")
+            return
+        }
         val ownNum = headerOwn ?: matchedStored.displayNumber
         val transferSrc = headers["x-simhub-transfer"]?.takeIf { it.isNotBlank() }
         val transferReason = headers["x-simhub-transfer-reason"]?.takeIf { it.isNotBlank() }
@@ -1495,17 +1512,36 @@ class PjsipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : local.simh
     }
 
     private fun resolveInboundStoredAccount(sipKey: String, ownNumber: String?): StoredSipAccount? {
-        val candidates = storedOrder.filter { it.sipTransportKey() == sipKey }
-        if (candidates.isEmpty()) return null
-        if (!ownNumber.isNullOrBlank()) {
-            val clean = ownNumber.trim()
-            val digits = clean.removePrefix("+")
-            candidates.firstOrNull {
-                val p = it.phoneNumber.trim()
-                p.isNotEmpty() && (p == clean || p.removePrefix("+") == digits)
-            }?.let { return it }
+        val enabledCandidates = storedOrder.filter {
+            it.enabled && it.hasCredential && it.sipTransportKey() == sipKey
         }
-        return candidates.firstOrNull { it.enabled } ?: candidates.first()
+        if (enabledCandidates.isEmpty()) return null
+        val cleanOwn = ownNumber?.trim().orEmpty()
+        if (cleanOwn.isNotEmpty()) {
+            val ownDigits = cleanOwn.removePrefix("+")
+            val ownCanonical = PhoneAccountStore.canonicalPhoneIdentity(cleanOwn, "")
+            enabledCandidates.firstOrNull { acc ->
+                val p = acc.phoneNumber.trim()
+                if (p.isNotEmpty() && (p == cleanOwn || p.removePrefix("+") == ownDigits)) {
+                    true
+                } else if (ownCanonical.isNotEmpty()) {
+                    val accCanonical = PhoneAccountStore.canonicalPhoneIdentity(acc.phoneNumber, acc.username)
+                    accCanonical.isNotEmpty() && accCanonical == ownCanonical
+                } else {
+                    false
+                }
+            }?.let { return it }
+            if (enabledCandidates.any { it.multiplex }) {
+                return null
+            }
+            if (ownCanonical.isNotEmpty()) {
+                val anyComparable = enabledCandidates.any {
+                    PhoneAccountStore.canonicalPhoneIdentity(it.phoneNumber, it.username).isNotEmpty()
+                }
+                if (anyComparable) return null
+            }
+        }
+        return enabledCandidates.first()
     }
 
     private fun normalizeRegistrar(raw: String, transport: String): String {
