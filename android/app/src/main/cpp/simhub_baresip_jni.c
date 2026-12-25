@@ -1155,7 +1155,8 @@ Java_local_simhub_phone_sip_BaresipNative_nativeDialWithCaller(
     struct pl name = PL("X-SimHub-From-Number");
     re_thread_enter();
     struct ua *ua = atomic_load(&g_running) ? find_live_ua(uaPtr) : NULL;
-    if (ua) {
+    /* Recheck inside the same re_main lock as ua_connect. The UI snapshot may be stale. */
+    if (ua && ua_isregistered(ua)) {
         err = ua_rm_custom_hdr(ua, &name);
         if (!err && *from) {
             struct pl value;

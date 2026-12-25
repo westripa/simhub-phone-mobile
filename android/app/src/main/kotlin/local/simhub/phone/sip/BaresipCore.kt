@@ -88,8 +88,6 @@ private class ActiveBaresipCall(
 class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSipCore, BaresipEventSink {
     companion object {
         private const val TAG = "BaresipCore"
-        private const val REGISTER_WAVE_BATCH_SIZE = 4
-        private const val REGISTER_WAVE_INTERVAL_MS = 60L
         private const val KEEPALIVE_PROBE_MIN_IDLE_MS = 10_000L
         private const val KEEPALIVE_PROBE_TIMEOUT_MS = 12_000L
         private const val FORCE_REFRESH_MIN_IDLE_MS = 15_000L
@@ -130,7 +128,10 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     private val pendingInvites = ConcurrentHashMap<String, PendingInviteMeta>()
     private val observedReasonsByCallId = ConcurrentHashMap<String, MutableList<String>>()
 
-    private var regWaveGen = 0
+    private val registrations = RegistrationQueue(
+        { delay, action -> main.postDelayed({ action() }, delay) },
+        ::sendRegistrations,
+    )
     @Volatile
     private var pendingRegRefreshAfterCall = false
 
@@ -146,14 +147,10 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     private var hwAgc: AutomaticGainControl? = null
     private var hwFxSessionId: Int = 0
 
-    private var retryAttempt = 0
-    private var retryScheduled = false
     private var transportsResetNeeded = false
-    private val retryDelaysMs = longArrayOf(2_000L, 5_000L, 10_000L, 20_000L, 30_000L)
-    private val retryRunnable = Runnable {
-        retryScheduled = false
-        ensureRegistered(fromTimer = true)
-    }
+    private var networkLost = false
+    private var registrationPaused = false
+    @Volatile private var registrationSession = Any()
     private val registerWatchdogRunnable = Runnable {
         checkStalledRegistrations(SystemClock.elapsedRealtime())
     }
@@ -192,6 +189,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     }
 
     override fun syncAccounts(accounts: List<StoredSipAccount>, registerNow: Boolean) {
+        if (registerNow) registrationPaused = false
         main.removeCallbacks(idleShutdownRunnable)
         local.simhub.phone.mobile.DeviceAccess.configure(accounts)
         storedOrder.clear()
@@ -226,6 +224,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             group == null || managedAccounts[sipKey]?.signature != group.first().configSignature()
         }
         for (sipKey in keysToRemove) {
+            registrations.cancel(sipKey)
             clearAuthRejection(sipKey)
             lastTransportActivityAtMs.remove(sipKey)
             lastRegisteredAtMs.remove(sipKey)
@@ -311,14 +310,20 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             main.post { registerAll() }
             return
         }
+        registrationPaused = false
+        registrations.clear()
         if (!engineStarted) {
             if (storedOrder.any { it.enabled && it.hasCredential }) {
                 syncAccounts(storedOrder.toList(), registerNow = true)
             }
             return
         }
-        refreshAndroidDns()
         clearAllAuthRejections()
+        if (networkLost) {
+            onNetworkChanged()
+            return
+        }
+        refreshAndroidDns()
         val keys = managedAccounts.keys.toList()
         if (keys.isEmpty()) {
             if (storedOrder.any { it.enabled && it.hasCredential }) {
@@ -335,26 +340,21 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             return
         }
         if (!engineStarted || shuttingDown) return
+        if (registrationPaused) return
+        // Android can notify us before addresses are available. Retry on the next keepalive.
+        if (networkLost || transportsResetNeeded) {
+            if (synchronized(callLock) { activeCall == null }) {
+                onNetworkChanged()
+            }
+            return
+        }
         val pendingKeys = managedAccounts.keys.filter { sipKey ->
             if (isAuthInCooldown(sipKey)) return@filter false
             val group = storedOrder.filter { it.enabled && it.hasCredential && it.sipTransportKey() == sipKey }
             group.isNotEmpty() && group.any { regStates[it.accountKey] != "registered" }
         }
-        if (pendingKeys.isEmpty()) {
-            retryAttempt = 0
-            retryScheduled = false
-            return
-        }
-        if (fromTimer || transportsResetNeeded) {
-            val addrCount = refreshAndroidNetworkConfig()
-            if (transportsResetNeeded && addrCount > 0 && synchronized(callLock) { activeCall == null }) {
-                val err = runCatching {
-                    BaresipNative.nativeResetTransports(reRegister = false, reinvite = false)
-                }.getOrDefault(-1)
-                transportsResetNeeded = (err != 0)
-                Log.i(TAG, "rebuilt baresip transports before retry addrCount=$addrCount err=$err")
-            }
-        }
+        if (pendingKeys.isEmpty()) return
+        if (fromTimer) refreshAndroidDns()
         scheduleRegisterWave(pendingKeys)
     }
 
@@ -364,11 +364,12 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             return
         }
         if (!engineStarted || shuttingDown) return
-        if (synchronized(callLock) { activeCall != null }) return
+        if (registrationPaused || synchronized(callLock) { activeCall != null }) return
 
         val now = SystemClock.elapsedRealtime()
         checkStalledRegistrations(now)
         ensureRegistered(fromTimer = false)
+        if (networkLost || transportsResetNeeded) return
 
         val streamKeys = registeredStreamSipKeys()
         val udpDueKeys = registeredUdpSipKeysDueForRefresh(now, forceRegister)
@@ -399,6 +400,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
 
         val timedOutKeys = mutableListOf<String>()
         for (sipKey in streamKeys) {
+            if (sipKey in registeringSinceMs) continue
             val probeAt = keepAliveProbeSentAtMs[sipKey]
             if (probeAt != null) {
                 if (now - probeAt >= KEEPALIVE_PROBE_TIMEOUT_MS) {
@@ -424,7 +426,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             }
         }
         if (timedOutKeys.isNotEmpty()) {
-            recoverStreamAccounts(timedOutKeys, reason = "keepalive_timeout")
+            recoverRegistrations(timedOutKeys, reason = "keepalive_timeout")
         }
     }
 
@@ -433,16 +435,21 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             main.post { onPushWakeup(targetExtension) }
             return
         }
-        if (shuttingDown) return
+        if (shuttingDown || registrationPaused) return
         if (!engineStarted) {
             if (storedOrder.any { it.enabled && it.hasCredential }) {
                 syncAccounts(storedOrder.toList(), registerNow = true)
             }
             return
         }
-        Log.i(TAG, "push wakeup received target=${maskId(targetExtension)}")
+        if (networkLost) {
+            onNetworkChanged()
+            return
+        }
+        Log.i(TAG, "push wakeup received")
         refreshAndroidNetworkConfig()
         if (synchronized(callLock) { activeCall == null }) {
+            invalidateRegistrations()
             // Reset stale sockets without letting baresip burst-register all UAs at once;
             // scheduleRegisterWave handles throttled registration immediately after.
             val err = runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = false) }
@@ -452,23 +459,34 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         }
     }
 
+    private fun invalidateRegistrations() {
+        // Drop callbacks already posted by re_main before the transport changed.
+        registrationSession = Any()
+        registrations.clear()
+        main.removeCallbacks(registerWatchdogRunnable)
+        registeringSinceMs.clear()
+        keepAliveProbeSentAtMs.clear()
+        lastRegisteredAtMs.clear()
+    }
+
     override fun onNetworkChanged() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post { onNetworkChanged() }
             return
         }
         if (!engineStarted || shuttingDown) return
-        main.removeCallbacks(retryRunnable)
-        main.removeCallbacks(registerWatchdogRunnable)
-        retryScheduled = false
-        retryAttempt = 0
-        keepAliveProbeSentAtMs.clear()
-        registeringSinceMs.clear()
-        clearAllAuthRejections()
+        if (registrationPaused) return
+        invalidateRegistrations()
 
         val addrCount = refreshAndroidNetworkConfig()
-        if (addrCount == 0) {
-            Log.i(TAG, "network changed but no usable local IP yet; waiting for link properties")
+        networkLost = addrCount == 0
+        if (networkLost) {
+            if (!transportsResetNeeded) {
+                Log.i(TAG, "network changed; waiting for link properties")
+                for (key in managedAccounts.keys) markRegistrationFailed(key, "等待网络连接")
+                emitAccountsSnapshot()
+                emitAggregateRegistration()
+            }
             transportsResetNeeded = true
             return
         }
@@ -485,7 +503,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             pendingRegRefreshAfterCall = true
         } else {
             for (acc in storedOrder) {
-                if (acc.enabled && acc.hasCredential) {
+                if (acc.enabled && acc.hasCredential && !isAuthInCooldown(acc.sipTransportKey())) {
                     regStates[acc.accountKey] = "registering"
                     regReasons[acc.accountKey] = null
                 }
@@ -502,15 +520,9 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             return
         }
         if (!engineStarted || shuttingDown) return
+        networkLost = true
         Log.i(TAG, "default network lost; flushing stale baresip transports")
-        regWaveGen++
-        main.removeCallbacks(retryRunnable)
-        main.removeCallbacks(registerWatchdogRunnable)
-        retryScheduled = false
-        retryAttempt = 0
-        keepAliveProbeSentAtMs.clear()
-        registeringSinceMs.clear()
-        lastRegisteredAtMs.clear()
+        invalidateRegistrations()
         transportsResetNeeded = true
         val hasActive = synchronized(callLock) { activeCall != null }
         if (!hasActive) {
@@ -528,12 +540,8 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     }
 
     override fun unregisterAll() {
-        regWaveGen++
-        main.removeCallbacks(retryRunnable)
-        main.removeCallbacks(registerWatchdogRunnable)
-        retryScheduled = false
-        registeringSinceMs.clear()
-        lastRegisteredAtMs.clear()
+        registrationPaused = true
+        invalidateRegistrations()
         for ((_, managed) in managedAccounts) {
             runCatching { BaresipNative.nativeUaUnregister(managed.uaPtr) }
         }
@@ -554,6 +562,8 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
 
     override fun dial(number: String, accountKey: String?) {
         if (!engineStarted) throw DialFailure("CORE_UNAVAILABLE")
+        if (networkLost) throw DialFailure("NETWORK_OFFLINE")
+        if (registrationPaused) throw DialFailure("NO_ACCOUNT")
         val (cfg, targetAccount) = selectDialAccount(accountKey) ?: throw DialFailure("NO_ACCOUNT")
         local.simhub.phone.mobile.DeviceAccess.blocked(cfg.accountKey)?.let { throw DialFailure(it) }
         val cleanTarget = number.trim()
@@ -587,6 +597,10 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         try {
             syncInitialCallAudioState()
             val status = BaresipNative.nativeDialWithCaller(call.uaPtr, destination, caller, result)
+            if (status == android.system.OsConstants.ENOTCONN) {
+                recoverRegistrations(listOf(cfg.sipTransportKey()), "dial_unregistered")
+                throw DialFailure("NO_ACCOUNT")
+            }
             if (status != 0 || result[0] == 0L) {
                 throw DialFailure("BARESIP_ERROR", status.takeIf { it in 1..65535 })
             }
@@ -767,10 +781,8 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
 
     override fun dispose() {
         shuttingDown = true
-        main.removeCallbacks(retryRunnable)
         main.removeCallbacks(registerWatchdogRunnable)
         main.removeCallbacks(idleShutdownRunnable)
-        retryScheduled = false
         val call = synchronized(callLock) {
             val cur = activeCall
             activeCall = null
@@ -792,19 +804,20 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
 
     override fun onUaEvent(eventType: String, uaPtr: Long, text: String) {
         val sipKey = sipKeyByUaPtr[uaPtr] ?: return
+        val session = registrationSession
         main.post {
-            if (!managedAccounts.containsKey(sipKey)) return@post
+            if (session !== registrationSession || shuttingDown || networkLost || registrationPaused ||
+                managedAccounts[sipKey]?.uaPtr != uaPtr
+            ) return@post
             when (eventType) {
                 "REGISTERING" -> {
                     val now = SystemClock.elapsedRealtime()
                     var changed = false
-                    var anyNotRegistered = false
                     for (acc in storedOrder) {
                         if (acc.enabled && acc.hasCredential && acc.sipTransportKey() == sipKey) {
                             // Keep already-registered accounts in "registered" during silent
                             // periodic or wake-up refreshes so the UI never flickers or stalls.
                             if (regStates[acc.accountKey] != "registered") {
-                                anyNotRegistered = true
                                 if (regStates[acc.accountKey] != "registering" || regReasons[acc.accountKey] != null) {
                                     regStates[acc.accountKey] = "registering"
                                     regReasons[acc.accountKey] = null
@@ -813,10 +826,8 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
                             }
                         }
                     }
-                    if (anyNotRegistered) {
-                        registeringSinceMs.putIfAbsent(sipKey, now)
-                        scheduleRegisterWatchdog()
-                    }
+                    registeringSinceMs.putIfAbsent(sipKey, now)
+                    scheduleRegisterWatchdog()
                     if (changed) {
                         emitAccountsSnapshot()
                         emitAggregateRegistration()
@@ -826,6 +837,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
                     val now = SystemClock.elapsedRealtime()
                     keepAliveProbeSentAtMs.remove(sipKey)
                     registeringSinceMs.remove(sipKey)
+                    if (registrations.cancel(sipKey)) Log.i(TAG, "SIP registration recovered after retry")
                     clearAuthRejection(sipKey)
                     lastTransportActivityAtMs[sipKey] = now
                     lastRegisteredAtMs[sipKey] = now
@@ -839,11 +851,6 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
                     emitAggregateRegistration(code = 200, reason = "OK")
                     if (registeringSinceMs.isEmpty()) {
                         main.removeCallbacks(registerWatchdogRunnable)
-                    }
-                    if (!hasRetryableUnregisteredAccounts()) {
-                        main.removeCallbacks(retryRunnable)
-                        retryScheduled = false
-                        retryAttempt = 0
                     }
                 }
                 "REGISTER_FAIL", "FALLBACK_FAIL" -> {
@@ -870,15 +877,10 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
                             )
                         }
                     }
-                    for (acc in storedOrder) {
-                        if (acc.enabled && acc.hasCredential && acc.sipTransportKey() == sipKey) {
-                            regStates[acc.accountKey] = "failed"
-                            regReasons[acc.accountKey] = reason
-                        }
-                    }
+                    markRegistrationFailed(sipKey, reason)
                     emitAccountsSnapshot()
                     emitAggregateRegistration(code = code.takeIf { it > 0 }, reason = reason)
-                    scheduleRetryIfNeeded()
+                    retryRegistration(sipKey)
                 }
                 "UNREGISTERING" -> {
                     registeringSinceMs.remove(sipKey)
@@ -1033,9 +1035,11 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
 
     override fun onOptionsResult(uaPtr: Long, err: Int, scode: Int) {
         val sipKey = sipKeyByUaPtr[uaPtr] ?: return
+        val session = registrationSession
         main.post {
-            keepAliveProbeSentAtMs.remove(sipKey)
-            if (shuttingDown || !managedAccounts.containsKey(sipKey)) return@post
+            if (session !== registrationSession || shuttingDown || managedAccounts[sipKey]?.uaPtr != uaPtr ||
+                keepAliveProbeSentAtMs.remove(sipKey) == null
+            ) return@post
             val alive = err == 0 && scode in 200..499 && scode != 408
             if (alive) {
                 lastTransportActivityAtMs[sipKey] = SystemClock.elapsedRealtime()
@@ -1047,7 +1051,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
                 return@post
             }
             if (sipKey in registeredStreamSipKeys()) {
-                recoverStreamAccounts(listOf(sipKey), reason = "options_failed")
+                recoverRegistrations(listOf(sipKey), reason = "options_failed")
             }
         }
     }
@@ -1298,8 +1302,7 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         if (callRecorder.isRecording) {
             runCatching { callRecorder.stop() }
         }
-        regWaveGen++
-        main.removeCallbacks(registerWatchdogRunnable)
+        invalidateRegistrations()
         main.removeCallbacks(idleShutdownRunnable)
         flushDrainingUas()
         for ((_, managed) in managedAccounts) {
@@ -1312,9 +1315,6 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
         pendingInvites.clear()
         observedReasonsByCallId.clear()
         lastTransportActivityAtMs.clear()
-        lastRegisteredAtMs.clear()
-        registeringSinceMs.clear()
-        keepAliveProbeSentAtMs.clear()
         runCatching { BaresipNative.nativeStop() }
         engineStarted = false
     }
@@ -1572,58 +1572,56 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
     }
 
     private fun scheduleRegisterWave(sipKeys: List<String>) {
-        val unique = sipKeys.distinct().filter { managedAccounts.containsKey(it) }
-        if (unique.isEmpty()) return
-        val gen = ++regWaveGen
-        var offset = 0L
-        for (chunk in unique.chunked(REGISTER_WAVE_BATCH_SIZE)) {
-            main.postDelayed({
-                if (gen != regWaveGen || shuttingDown || !engineStarted) return@postDelayed
-                val now = SystemClock.elapsedRealtime()
-                var hadSendError = false
-                for (sipKey in chunk) {
-                    val managed = managedAccounts[sipKey] ?: continue
-                    val err = runCatching { BaresipNative.nativeUaRegister(managed.uaPtr) }.getOrDefault(-1)
-                    if (err != 0) {
-                        hadSendError = true
-                        registeringSinceMs.remove(sipKey)
-                        for (acc in storedOrder) {
-                            if (acc.sipTransportKey() == sipKey) {
-                                regStates[acc.accountKey] = "failed"
-                                regReasons[acc.accountKey] = "注册发送失败 ($err)"
-                            }
-                        }
-                    } else {
-                        val anyNotRegistered = storedOrder.any {
-                            it.enabled && it.hasCredential && it.sipTransportKey() == sipKey &&
-                                regStates[it.accountKey] != "registered"
-                        }
-                        if (anyNotRegistered) {
-                            registeringSinceMs[sipKey] = now
-                        }
-                    }
-                }
-                emitAccountsSnapshot()
-                emitAggregateRegistration()
-                if (registeringSinceMs.isNotEmpty()) {
-                    scheduleRegisterWatchdog()
-                }
-                if (hadSendError) {
-                    scheduleRetryIfNeeded()
-                }
-            }, offset)
-            offset += REGISTER_WAVE_INTERVAL_MS
+        if (networkLost || registrationPaused) return
+        registrations.enqueue(sipKeys.filter { it in managedAccounts && it !in registeringSinceMs })
+    }
+
+    private fun sendRegistrations(chunk: List<String>) {
+        if (shuttingDown || !engineStarted || networkLost || registrationPaused) return
+        val now = SystemClock.elapsedRealtime()
+        var failures = 0
+        for (sipKey in chunk) {
+            if (isAuthInCooldown(sipKey) || sipKey in registeringSinceMs) continue
+            val managed = managedAccounts[sipKey] ?: continue
+            keepAliveProbeSentAtMs.remove(sipKey)
+            val err = runCatching { BaresipNative.nativeUaRegister(managed.uaPtr) }.getOrDefault(-1)
+            if (err == 0) {
+                // Watch silent renewals too. A missing callback must not leave a stale green line.
+                registeringSinceMs[sipKey] = now
+            } else {
+                failures++
+                markRegistrationFailed(sipKey, "注册发送失败 ($err)")
+                retryRegistration(sipKey)
+            }
+        }
+        if (failures > 0) {
+            Log.w(TAG, "SIP registration send failures count=$failures")
+            emitAccountsSnapshot()
+            emitAggregateRegistration()
+        }
+        if (registeringSinceMs.isNotEmpty()) scheduleRegisterWatchdog()
+    }
+
+    private fun markRegistrationFailed(sipKey: String, reason: String) {
+        for (acc in storedOrder) {
+            if (acc.enabled && acc.hasCredential && acc.sipTransportKey() == sipKey) {
+                regStates[acc.accountKey] = "failed"
+                regReasons[acc.accountKey] = reason
+            }
         }
     }
 
-    private fun recoverStreamAccounts(sipKeys: List<String>, reason: String) {
-        val unique = sipKeys.distinct().filter { managedAccounts.containsKey(it) }
-        if (unique.isEmpty() || !engineStarted || shuttingDown) return
-        Log.i(TAG, "recovering ${unique.size} stream SIP account(s) reason=$reason")
-        refreshAndroidNetworkConfig()
-        val err = runCatching { BaresipNative.nativeResetTransports(reRegister = false, reinvite = false) }
-            .getOrDefault(-1)
-        transportsResetNeeded = (err != 0)
+    private fun recoverRegistrations(sipKeys: List<String>, reason: String) {
+        val unique = sipKeys.distinct().filter { it in managedAccounts }
+        if (unique.isEmpty() || !engineStarted || shuttingDown || registrationPaused || networkLost) return
+        // nativeResetTransports affects every UA. Only a network change warrants that reset.
+        Log.w(TAG, "SIP registration recovery count=${unique.size} reason=$reason")
+        for (key in unique) {
+            keepAliveProbeSentAtMs.remove(key)
+            markRegistrationFailed(key, "连接失效，正在重新注册")
+        }
+        emitAccountsSnapshot()
+        emitAggregateRegistration()
         scheduleRegisterWave(unique)
     }
 
@@ -1670,46 +1668,25 @@ class BaresipCore(private val emitEvent: (Map<String, Any?>) -> Unit) : NativeSi
             scheduleRegisterWatchdog()
             return
         }
-        var anyStalled = false
         for (sipKey in stalledKeys) {
             registeringSinceMs.remove(sipKey)
-            val group = storedOrder.filter { it.enabled && it.hasCredential && it.sipTransportKey() == sipKey }
-            if (group.isEmpty() || group.all { regStates[it.accountKey] == "registered" }) continue
-            anyStalled = true
-            for (acc in group) {
-                regStates[acc.accountKey] = "failed"
-                regReasons[acc.accountKey] = "连接超时，正在重试"
-            }
+            markRegistrationFailed(sipKey, "连接超时，正在重试")
+            retryRegistration(sipKey)
         }
-        if (anyStalled) {
-            Log.w(TAG, "detected ${stalledKeys.size} stalled SIP registration(s); resetting transports and retrying")
-            transportsResetNeeded = true
-            emitAccountsSnapshot()
-            emitAggregateRegistration(reason = "连接超时，正在重试")
-            scheduleRetryIfNeeded()
-        }
+        Log.w(TAG, "SIP registration timeout count=${stalledKeys.size}")
+        emitAccountsSnapshot()
+        emitAggregateRegistration(reason = "连接超时，正在重试")
         if (registeringSinceMs.isNotEmpty()) {
             scheduleRegisterWatchdog()
         }
     }
 
-    private fun hasRetryableUnregisteredAccounts(): Boolean {
-        return managedAccounts.keys.any { sipKey ->
-            if (isAuthInCooldown(sipKey)) return@any false
-            val group = storedOrder.filter { it.enabled && it.hasCredential && it.sipTransportKey() == sipKey }
-            group.isNotEmpty() && group.any { regStates[it.accountKey] != "registered" }
+    private fun retryRegistration(sipKey: String) {
+        if (registrationPaused || networkLost || shuttingDown || isAuthInCooldown(sipKey)) {
+            registrations.cancel(sipKey)
+            return
         }
-    }
-
-    private fun scheduleRetryIfNeeded() {
-        if (retryScheduled || shuttingDown || !hasRetryableUnregisteredAccounts()) return
-        val baseDelay = retryDelaysMs[minOf(retryAttempt, retryDelaysMs.lastIndex)]
-        val jitter = kotlin.random.Random.nextLong(0L, (baseDelay / 5L).coerceAtLeast(1L))
-        val delay = baseDelay + jitter
-        retryAttempt = minOf(retryAttempt + 1, retryDelaysMs.lastIndex)
-        retryScheduled = true
-        Log.i(TAG, "scheduling SIP registration retry in ${delay}ms (attempt=$retryAttempt)")
-        main.postDelayed(retryRunnable, delay)
+        registrations.retry(sipKey)
     }
 
     private fun isPermanentAuthFailure(code: Int): Boolean = code == 401 || code == 403 || code == 404
