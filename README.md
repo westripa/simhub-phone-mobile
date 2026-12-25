@@ -8,7 +8,7 @@
 
 ## 核心特性
 
-- **标准 SIP + TLS + SRTP + 高清音频**：默认原生内核基于 **baresip 4.14.0 + libre 4.14.0 + OpenSSL 3.0.16 + libopus 1.5.2（48 kHz 宽带 VoIP + FEC）+ Android AAudio + Rust `nnnoiseless` AI 降噪**（已配置 `verifyServer=true` 并加载 Android 系统 CA 信任库；保留 `-PsipEngine=pjsip` 可选回退构建）。
+- **标准 SIP + TLS + SRTP + 高清音频**：Android 原生内核基于 **baresip 4.14.0 + libre 4.14.0 + OpenSSL 3.0.16 + libopus 1.5.2（48 kHz 宽带 VoIP + FEC）+ Android AAudio + Rust `nnnoiseless` AI 降噪**（已配置 `verifyServer=true` 并加载 Android 系统 CA 信任库）。
 - **扫码与配网链接即用**：支持直接扫码或粘贴配网链接（`/api/v1/provisioning/{token}`）、XML / `linphonerc` / JSON 或手动单号导入，无需在安装包内硬编码服务器或账号。
 - **Android Keystore 安全落盘**：账号凭据与 Digest `HA1` 使用 Android Keystore AES-256-GCM 加密保存。
 - **系统级通话、双向录音与后台保活**：集成前台常驻服务（`phoneCall|microphone`）、自管 Android Telecom `ConnectionService`、`AlarmManager` 锁屏保活与弱网切网重连、听筒防误触息屏、本地双向立体声 `.m4a` 通话录音、锁屏全屏来电提醒、蓝牙/听筒/扬声器切换、DTMF 与保持/恢复。
@@ -33,7 +33,7 @@
    ./scripts/build-baresip-android.sh --abis arm64-v8a
    ```
 
-3. 构建默认 Release APK（如需构建历史 PJSIP 回退版本，先运行 `./scripts/build-pjsip-android.sh --abis arm64-v8a --sync-java` 并附加 `-PsipEngine=pjsip`）：
+3. 构建 Android ARM64 Release APK
 
    ```sh
    flutter build apk --release --target-platform android-arm64 -PabiFilters=arm64-v8a
@@ -57,14 +57,14 @@ base64 -w 0 simhub-release.jks
 
 ## GitHub Actions CI/CD
 
-- **CI（`.github/workflows/ci.yml`）**：每次 push 到 `main` 或发起 PR 时自动运行 `flutter analyze`、`flutter test`、`cargo test`，源码编译/缓存默认 `baresip` 内核验证 `arm64-v8a` APK 可构建（并校验不含 `libpjsua2.so`），同时验证 `-PsipEngine=pjsip` 回退构建不退化。
-- **发版（`.github/workflows/release.yml`）**：推送版本 tag（如 `git tag v0.2.9 && git push origin v0.2.9`）或在 Actions 页面手动触发，自动构建默认 `baresip` 签名 Release APK、`SHA256SUMS.txt` 与应用内升级清单 `latest.json`，并发布至 `westripa/simhub-phone-mobile` GitHub Releases。
+- **CI** 在推送主分支和创建 PR 时运行 Flutter 分析与测试、Rust 测试，并检查 ARM64 APK 的原生库、所有 DEX 文件和许可文件。
+- **发版（`.github/workflows/release.yml`）**：推送版本 tag（如 `git tag -a v0.2.12 -m v0.2.12 && git push origin v0.2.12`）或在 Actions 页面手动触发，自动构建默认 `baresip` 签名 Release APK、`SHA256SUMS.txt` 与应用内升级清单 `latest.json`，并发布至 `westripa/simhub-phone-mobile` GitHub Releases。
 - **应用内自动更新**：支持在客户端启动后自动静默检查或由「号码管理 -> 右上角菜单 -> 检查更新」触发，从 GitHub Releases 拉取 `latest.json`、校验 SHA-256 摘要后调用系统 `FileProvider` 安装器一键升级。
 
 ## iOS 说明
 
-`ios/` 目前包含 Flutter 工程壳与统一应用图标资源，原生 Swift `PhoneCore`（CallKit / AVAudioSession / PushKit）属于下一阶段计划；未来如需上架 Apple App Store，可通过采购 PJSIP 商业授权或基于 `PhoneCore` 抽象切换至 BSD 许可内核（如 `baresip + libre`）。
+`ios/` 目前包含 Flutter 工程壳与统一应用图标资源，原生 Swift `PhoneCore`（CallKit / AVAudioSession / PushKit）属于下一阶段计划。
 
 ## 开源协议
 
-本项目以 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 开源，完整条款见 [LICENSE](LICENSE)，第三方依赖与源码构建说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+从 v0.2.12 起，自有应用代码采用 [Apache License 2.0](LICENSE)，详见[授权说明](LICENSING.md)。第三方组件保留原有许可，见 [NOTICE](NOTICE) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。历史发行版以对应标签中的授权文件为准。

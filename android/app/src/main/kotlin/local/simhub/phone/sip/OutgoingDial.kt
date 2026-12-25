@@ -74,14 +74,8 @@ internal class OutgoingDial(
             val core = PhoneRuntime.core ?: throw DialFailure("CORE_UNAVAILABLE")
             core.dial(number, accountKey)
         } catch (error: Exception) {
-            val code = (error as? DialFailure)?.code
-                ?: if (BuildConfig.SIP_ENGINE == "pjsip") "PJSIP_ERROR" else "BARESIP_ERROR"
-            // PJSUA2 can append the URI and other identifying data to the exception.
-            // Extract only a numeric pj_status_t, never forward the raw text.
-            val status = if (code == "PJSIP_ERROR") {
-                Regex("""(?i)\bstatus[ :=]+(\d{5,6})\b""").find(error.message.orEmpty())?.groupValues?.get(1)?.toInt()
-            } else (error as? DialFailure)?.nativeStatus
-            fail(code, status)
+            val failure = error as? DialFailure
+            fail(failure?.code ?: "BARESIP_ERROR", failure?.nativeStatus)
             return false
         }
         log("accepted")

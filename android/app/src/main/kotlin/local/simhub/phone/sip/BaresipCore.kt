@@ -74,7 +74,7 @@ private class ActiveBaresipCall(
 /**
  * Multi-account baresip + libre SIP UA engine implementing [NativeSipCore].
  *
- * Parity with PjsipCore:
+ * SIP and media responsibilities:
  * - Precomputed MD5 HA1 Digest auth (via BSD-licensed libre HA1 patch) & password auth
  * - SIP/TLS (TLS 1.2/1.3) with Android system CA bundle + mandatory SDES-SRTP (`srtp-mand`)
  * - Opus (16 kHz / 24 kbps / FEC / DTX off) + G.711 fallback over Android AAudio (API 28+,

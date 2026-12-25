@@ -34,13 +34,6 @@ val requestedAbis =
         ?.takeIf { it.isNotEmpty() }
         ?: listOf("x86_64", "arm64-v8a")
 
-val sipEngine =
-    (project.findProperty("sipEngine") as String? ?: System.getenv("SIMHUB_SIP_ENGINE"))
-        ?.trim()
-        ?.lowercase()
-        ?.takeIf { it == "baresip" || it == "pjsip" }
-        ?: "baresip"
-
 val appIdSuffix =
     (project.findProperty("appIdSuffix") as String? ?: System.getenv("SIMHUB_APP_ID_SUFFIX"))
         ?.trim()
@@ -73,7 +66,7 @@ android {
         manifestPlaceholders["appLabel"] = appLabel
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = if (sipEngine == "baresip") maxOf(flutter.minSdkVersion, 28) else flutter.minSdkVersion
+        minSdk = maxOf(flutter.minSdkVersion, 28)
         targetSdk = flutter.targetSdkVersion
         // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
         // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
@@ -89,9 +82,9 @@ android {
                 .replace("\\", "\\\\")
                 .replace("\"", "\\\"")
         resValue("string", "simhub_update_manifest_url", updateManifestUrl)
-        buildConfigField("String", "SIP_ENGINE", "\"$sipEngine\"")
+        buildConfigField("String", "SIP_ENGINE", "\"baresip\"")
 
-        // Native SIP engines can be built for both x86_64 emulators and arm64 phones.
+        // The SIP engine can be built for both x86_64 emulators and arm64 phones.
         ndk {
             abiFilters += requestedAbis
         }
@@ -111,11 +104,8 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            if (sipEngine == "baresip") {
-                excludes += setOf("**/libpjsua2.so", "**/libc++_shared.so")
-            } else {
-                excludes += setOf("**/libsimhub_baresip.so")
-            }
+            // Old local builds may leave native binaries in the ignored jniLibs directory.
+            excludes += setOf("**/libpjsua2.so", "**/libc++_shared.so")
         }
     }
 

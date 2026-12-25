@@ -1,9 +1,9 @@
 import '../models/phone_models.dart';
 import '../models/sound_settings.dart';
 
-/// Matches Android native libpjsua2.so compile-time PJSUA_MAX_ACC = 8.
+/// Matches the Android transport limit used by PhoneAccountStore.
 /// `device` multiplex mode shares 1 SIP transport across 512+ numbers.
-const int maxLiveSipTransports = 8;
+const int maxLiveSipTransports = 128;
 
 final RegExp _phoneSeparatorPattern = RegExp(r'[\s\-\(\)]+');
 final RegExp _phoneDigitsPattern = RegExp(r'^\+?(\d{7,15})$');
@@ -79,7 +79,7 @@ class SipConfig {
   /// Native SIP registrar, e.g. `sip:REGISTRAR_HOST:PORT;transport=tls`.
   final String? registrarUri;
 
-  /// Emulator-only debug switch: use PJSIP's null audio device.
+  /// Emulator-only debug switch: use the null audio device.
   final bool nullAudio;
   final List<String> iceServers;
 }
@@ -602,7 +602,7 @@ class BackgroundReadiness {
 }
 
 /// The native side owns SIP, media and call state. Flutter only consumes this
-/// interface so the PJSIP/WebRTC implementation can be replaced later without
+/// interface so the native implementation can be replaced later without
 /// touching the UI.
 abstract class PhoneCore {
   Stream<CoreRegistration> get registration;

@@ -359,13 +359,9 @@ class PhoneCoreBridge(
                     val args = call.arguments as? Map<*, *>
                         ?: throw IllegalArgumentException("saveSoundSettings requires a map")
                     val saved = SoundSettingsStore.save(requireContext(), args)
-                    if (local.simhub.phone.sip.SipCoreFactory.activeEngine() ==
-                        local.simhub.phone.sip.SipCoreFactory.ENGINE_BARESIP
-                    ) {
-                        local.simhub.phone.sip.BaresipNative.setNoiseSuppressionIfLoaded(
-                            saved.aiNoiseSuppression,
-                        )
-                    }
+                    local.simhub.phone.sip.BaresipNative.setNoiseSuppressionIfLoaded(
+                        saved.aiNoiseSuppression,
+                    )
                     result.success(saved.toMap())
                 }
                 "pickSystemRingtone" -> {
@@ -439,7 +435,7 @@ class PhoneCoreBridge(
             result.error("SIP_CAPACITY_EXCEEDED", error.message ?: "capacity limit exceeded", null)
         } catch (error: Exception) {
             Log.e("PhoneCoreBridge", "${call.method} failed: ${error.message}")
-            result.error("PJSIP_ERROR", error.message ?: "native core error", null)
+            result.error("BARESIP_ERROR", "native core error", null)
         }
     }
 
@@ -487,7 +483,7 @@ class PhoneCoreBridge(
     private fun ensureCore(): local.simhub.phone.sip.NativeSipCore {
         val existing = PhoneRuntime.core
         if (existing != null) return existing
-        val created = local.simhub.phone.sip.SipCoreFactory.create(PhoneRuntime::onCoreEvent)
+        val created = local.simhub.phone.sip.BaresipCore(PhoneRuntime::onCoreEvent)
         PhoneRuntime.core = created
         return created
     }

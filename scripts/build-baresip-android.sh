@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Reproducible build script for OpenSSL 3.0.16 + libopus 1.5.2 + libre 4.14.0 + baresip 4.14.0
-# linked with our JNI bridge into libsimhub_baresip.so (100% BSD/Apache licensed, zero GPL/libc++_shared).
+# linked with our JNI bridge into libsimhub_baresip.so.
 # Defaults to Android API 28 so baresip's native AAudio driver enables VOICE_COMMUNICATION
 # hardware AEC/NS/AGC alongside OpenSL ES fallback.
 
