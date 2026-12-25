@@ -67,4 +67,4 @@ base64 -w 0 simhub-release.jks
 
 ## 开源协议
 
-当前项目许可见 [LICENSE](LICENSE) 和 [授权说明](LICENSING.md)。第三方组件保留原有许可，见 [NOTICE](NOTICE) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。历史发行版以对应标签中的授权文件为准。
+从 v0.2.12 起，自有应用代码采用 [Apache License 2.0](LICENSE)，详见[授权说明](LICENSING.md)。第三方组件保留原有许可，见 [NOTICE](NOTICE) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。历史发行版以对应标签中的授权文件为准。
