@@ -19,8 +19,7 @@ internal interface BaresipEventSink {
 
     /**
      * Receives SIP `Reason:` header lines observed on inbound responses, CANCEL, or BYE
-     * messages for the given SIP Call-ID so rich failure / completed-elsewhere semantics
-     * match [local.simhub.phone.PjsipCore].
+     * messages for the given SIP Call-ID to distinguish failures from calls completed elsewhere.
      */
     fun onCallReasonHeaders(sipCallId: String, reasonsText: String)
 

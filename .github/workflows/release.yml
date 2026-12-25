@@ -97,12 +97,12 @@ jobs:
             ${MIRROR_DART_ARGS[@]+"${MIRROR_DART_ARGS[@]}"} \
             --build-name="$BUILD_NAME" \
             --build-number="$BUILD_NUMBER"
-          unzip -l build/app/outputs/flutter-apk/app-release.apk | grep -q 'lib/arm64-v8a/libsimhub_baresip.so'
-          ! unzip -l build/app/outputs/flutter-apk/app-release.apk | grep -q 'libpjsua2.so'
+          python3 scripts/check-android-apk.py build/app/outputs/flutter-apk/app-release.apk
           mkdir -p release-assets
           APK_NAME="SimHub-Phone-${VERSION}-arm64-${SIGNED_SUFFIX}.apk"
           cp build/app/outputs/flutter-apk/app-release.apk "release-assets/${APK_NAME}"
           cp LICENSE release-assets/LICENSE.txt
+          cp NOTICE release-assets/NOTICE.txt
           cp THIRD_PARTY_NOTICES.md release-assets/THIRD_PARTY_NOTICES.md
           (
             CHANGELOG_PATH="$PWD/CHANGELOG.md"
@@ -156,6 +156,7 @@ jobs:
             release-assets/SHA256SUMS.txt
             release-assets/latest.json
             release-assets/LICENSE.txt
+            release-assets/NOTICE.txt
             release-assets/THIRD_PARTY_NOTICES.md
           body_path: release-assets/RELEASE_NOTES.md
           generate_release_notes: true

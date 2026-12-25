@@ -518,7 +518,7 @@ void main() {
     expect(formatRegistrationError('408 Request Timeout'), '注册响应超时，正在重试');
     expect(
       formatRegistrationError(
-        '503 SSL certificate verification error (PJSIP_TLS_ECERTVERIF)',
+        '503 SSL certificate verification error',
       ),
       'TLS 证书校验或握手失败',
     );
@@ -601,16 +601,16 @@ void main() {
     expect(core.loadAccountsCalls, 1);
   });
 
-  test('per_number capacity overflow (>8 live SIP transports) rejects atomically with 0 partial saves', () async {
+  test('per_number capacity overflow rejects atomically with 0 partial saves', () async {
     final initial = [
-      for (var i = 0; i < 5; i++) _sampleAccount(username: 'c_init_$i'),
+      for (var i = 0; i < maxLiveSipTransports - 3; i++) _sampleAccount(username: 'c_init_$i'),
     ];
     final core = FakePhoneCore(initialAccounts: initial);
     final controller = PhoneController(core: core, history: []);
     await controller.start();
-    expect(controller.accounts, hasLength(5));
+    expect(controller.accounts, hasLength(maxLiveSipTransports - 3));
 
-    // Batch attempting to add 4 more per_number accounts pushes projected live transports to 9 (> 8):
+    // Adding four accounts exceeds the transport limit by one.
     // must reject all-or-nothing, bind 0 accounts, and return the explicit capacity error.
     final summary = await controller.importProvisioningBatch(
       ['https://prov.example.invalid/overflow-per-number'],
@@ -633,17 +633,17 @@ void main() {
     expect(summary.addedCount, 0);
     expect(summary.failures, hasLength(1));
     expect(summary.failures.single, contains('超过手机端上限（$maxLiveSipTransports 条）'));
-    expect(controller.accounts, hasLength(5));
+    expect(controller.accounts, hasLength(maxLiveSipTransports - 3));
 
-    // Disabled 9th account can be stored, but enabling all 9th live transport rejects atomically.
+    // A disabled extra account can be stored but cannot be enabled at capacity.
     await controller.upsertSipAccounts([
-      for (var i = 5; i < 8; i++) _sampleAccount(username: 'c_init_$i'),
-      _sampleAccount(username: 'c_disabled_9', enabled: false),
+      for (var i = maxLiveSipTransports - 3; i < maxLiveSipTransports; i++) _sampleAccount(username: 'c_init_$i'),
+      _sampleAccount(username: 'c_disabled_extra', enabled: false),
     ]);
-    expect(controller.accounts, hasLength(9));
+    expect(controller.accounts, hasLength(maxLiveSipTransports + 1));
 
     await expectLater(
-      controller.setAccountEnabled('c_disabled_9@sip.example.test', true),
+      controller.setAccountEnabled('c_disabled_extra@sip.example.test', true),
       throwsA(
         isA<PhoneCoreException>()
             .having((e) => e.code, 'code', 'SIP_CAPACITY_EXCEEDED')
@@ -651,7 +651,7 @@ void main() {
       ),
     );
     expect(
-      controller.accounts.firstWhere((a) => a.username == 'c_disabled_9').enabled,
+      controller.accounts.firstWhere((a) => a.username == 'c_disabled_extra').enabled,
       isFalse,
     );
   });
@@ -774,7 +774,7 @@ void main() {
     expect(controller.backgroundReadiness?.shouldAutoPrompt, isFalse);
   });
 
-  test('re-scanning same phone numbers on a new domain replaces old entries without hitting 8-transport limit', () async {
+  test('re-scanning same phone numbers on a new domain replaces old entries without hitting the transport limit', () async {
     final initial = [
       for (var i = 0; i < maxLiveSipTransports; i++)
         SipAccountConfig(
@@ -803,7 +803,7 @@ void main() {
         final items = [
           for (var i = 0; i < maxLiveSipTransports; i++)
             '{"slot": $i, "sip_username": "d_new_01", "number": "+1555000800$i", "domain": "new.sip.example", "ha1": "fedcba9876543210fedcba9876543210", "multiplex": true}',
-          '{"slot": 8, "sip_username": "d_new_01", "number": "+15550008008", "domain": "new.sip.example", "ha1": "fedcba9876543210fedcba9876543210", "multiplex": true}',
+          '{"slot": $maxLiveSipTransports, "sip_username": "d_new_01", "number": "${initial.first.phoneNumber}99", "domain": "new.sip.example", "ha1": "${initial.first.ha1}", "multiplex": true}',
         ];
         return parseProvisioningPayload('''
 {
@@ -816,10 +816,10 @@ void main() {
     );
 
     expect(summary.failures, isEmpty);
-    expect(summary.totalAccounts, 9);
-    expect(summary.updatedCount, 8);
+    expect(summary.totalAccounts, maxLiveSipTransports + 1);
+    expect(summary.updatedCount, maxLiveSipTransports);
     expect(summary.addedCount, 1);
-    expect(controller.accounts, hasLength(9));
+    expect(controller.accounts, hasLength(maxLiveSipTransports + 1));
     expect(
       controller.accounts.every((a) => a.domain == 'new.sip.example' && a.username == 'd_new_01'),
       isTrue,
@@ -1030,6 +1030,6 @@ class _FailingHangupPhoneCore extends FakePhoneCore {
 
   @override
   Future<void> hangup(String callId) async {
-    throw StateError('PJSIP_ESESSIONTERMINATED');
+    throw StateError('session terminated');
   }
 }

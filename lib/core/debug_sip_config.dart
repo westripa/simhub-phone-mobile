@@ -30,7 +30,7 @@ bool get nativeCoreSeedProvided =>
 /// Backwards-compatible alias for build-time native flag checks.
 bool get nativeCoreEnabled => useNativeCore && nativeCoreSeedProvided;
 
-/// Uses Android's native PJSIP core on real/emulator Android devices, while
+/// Uses Android's native baresip core on real/emulator Android devices, while
 /// keeping unit/widget tests deterministic on [FakePhoneCore].
 bool shouldUseNativeCore() {
   if (forceFakeCore || kIsWeb) return false;

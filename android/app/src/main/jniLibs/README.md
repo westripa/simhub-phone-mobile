@@ -1,9 +1,10 @@
-# Native Libraries (`jniLibs`)
+# Android SIP native library
 
-`libpjsua2.so` and `libc++_shared.so` are intentionally **not committed** to Git in order to keep the repository lightweight and ensure reproducible GPLv3 corresponding source builds.
+Build the baresip JNI library from the repository root before packaging.
 
-Run the reproducible build script from the repository root before building the Android APK:
-
-```bash
-./scripts/build-pjsip-android.sh --abis arm64-v8a --sync-java
+```sh
+./scripts/build-baresip-android.sh --abis arm64-v8a
 ```
+
+The generated ARM64 library lives in `arm64-v8a/libsimhub_baresip.so` and stays out of Git.
+CI checks both the packaged libraries and DEX files with `scripts/check-android-apk.py`.

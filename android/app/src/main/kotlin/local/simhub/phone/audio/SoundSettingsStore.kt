@@ -172,18 +172,14 @@ object SoundSettingsStore {
             vibrator?.hasVibrator() == true
         }.getOrDefault(false)
 
-        val aiNoiseSupported =
-            local.simhub.phone.sip.SipCoreFactory.activeEngine() ==
-                local.simhub.phone.sip.SipCoreFactory.ENGINE_BARESIP
-
         return mapOf(
             "supported" to true,
             "system_default_ringtone_title" to defaultTitle,
             "system_ringer_mode" to ringerMode,
             "system_ring_volume_pct" to ringVolumePct,
             "has_vibrator" to hasVibrator,
-            "ai_noise_suppression_supported" to aiNoiseSupported,
-            "call_recording_supported" to aiNoiseSupported,
+            "ai_noise_suppression_supported" to true,
+            "call_recording_supported" to true,
         )
     }
 

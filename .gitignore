@@ -55,7 +55,7 @@ app.*.map.json
 /android/app/*.jks
 /android/app/*.keystore
 
-# Reproducible native SIP binaries (built by scripts/build-pjsip-android.sh or scripts/build-baresip-android.sh)
+# Reproducible native SIP binaries (built by scripts/build-baresip-android.sh)
 /android/app/src/main/jniLibs/**/*.so
 /build-pjsip/
 /build-baresip/

@@ -8,7 +8,7 @@
 Flutter UI（多号池 / 配网导入 / 拨号 / 通话 / 历史 / 设置）
         │ MethodChannel (simhub.phone/core) & EventChannel (simhub.phone/events)
         ▼
-Native Core（Android Kotlin + PJSIP 2.17 / iOS Swift 待实现）
+Native Core（Android Kotlin + baresip 4.14.0 + libre 4.14.0 / iOS Swift 待实现）
   ├─ SIP over TLS（加载系统 CA + verifyServer） & SRTP
   ├─ 音频焦点、听筒 / 扬声器 / 蓝牙路由
   ├─ 前台服务保活（phoneCall|microphone） & 锁屏全屏来电提醒

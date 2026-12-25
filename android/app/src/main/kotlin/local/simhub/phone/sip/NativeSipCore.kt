@@ -1,12 +1,10 @@
 package local.simhub.phone.sip
 
-import local.simhub.phone.BuildConfig
-import local.simhub.phone.PjsipCore
 import local.simhub.phone.StoredSipAccount
 
 /**
  * Engine-agnostic contract between Android service/bridge layers and the
- * underlying native SIP UA implementation ([PjsipCore] or [BaresipCore]).
+ * underlying native SIP UA implementation ([BaresipCore]).
  */
 interface NativeSipCore {
     fun isSpeakerOn(): Boolean
@@ -39,18 +37,4 @@ interface NativeSipCore {
     fun resetCallAudioState()
     fun sendDtmf(digit: String)
     fun dispose()
-}
-
-internal object SipCoreFactory {
-    const val ENGINE_PJSIP = "pjsip"
-    const val ENGINE_BARESIP = "baresip"
-
-    fun activeEngine(): String = BuildConfig.SIP_ENGINE.trim().lowercase()
-
-    fun create(emitEvent: (Map<String, Any?>) -> Unit): NativeSipCore {
-        return when (activeEngine()) {
-            ENGINE_BARESIP -> BaresipCore(emitEvent)
-            else -> PjsipCore(emitEvent)
-        }
-    }
 }
